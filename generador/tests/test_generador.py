@@ -56,6 +56,13 @@ def test_la_diferencia_gana_a_la_equivalencia():
     assert facts.loc['costo_usd', 'estado'] == 'diferencia'
 
 
+@pytest.mark.parametrize('exito, dice', [(1.0, 'todas las corridas'), (0.0, 'ninguna corrida')])
+def test_sin_variacion_en_el_exito_no_se_declara_equivalencia(exito, dice):
+    facts = comparar(corridas().assign(exito=exito), 'A', 'B').set_index('metrica')
+    assert facts.loc['exito', 'estado'] == 'no concluyente'
+    assert dice in facts.loc['exito', 'texto']
+
+
 @pytest.mark.parametrize('efecto_costo', [1.0, 1.5])
 def test_el_texto_dice_los_numeros_del_fact(efecto_costo):
     for f in comparar(corridas(efecto_costo=efecto_costo), 'A', 'B').itertuples():

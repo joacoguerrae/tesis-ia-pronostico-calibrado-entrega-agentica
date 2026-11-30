@@ -8,6 +8,9 @@ estados:
 - equivalencia: no hay diferencia y el IC 90 % cae entero dentro del margen
   (equivale a un TOST con alfa 0,05);
 - no concluyente: ninguna de las dos.
+En el éxito, si todas las corridas de las dos versiones dan lo mismo (todas resueltas o
+ninguna), no hay variación con la que estimar la incertidumbre: el fact queda no
+concluyente y el texto lo dice, en lugar de declarar una equivalencia con intervalo de 0 a 0.
 El texto de cada fact se arma con plantillas a partir de los valores calculados.
 """
 import numpy as np
@@ -42,8 +45,10 @@ def diferencias_por_tarea(df, a, b):
 
 def comparar(df, a, b, alfa=ALFA):
     d = diferencias_por_tarea(df, a, b)
+    corridas = df[df.version.isin([a, b])]
     filas = []
     for m, tipo in METRICAS.items():
+        valores = corridas[m].dropna().unique()
         x = d[m].dropna()
         n = len(x)
         efecto, ee = x.mean(), x.std() / np.sqrt(n)
@@ -54,12 +59,14 @@ def comparar(df, a, b, alfa=ALFA):
             ic90_inf=efecto - t.ppf(1 - alfa) * ee, ic90_sup=efecto + t.ppf(1 - alfa) * ee,
             # Si todas las tareas dan la misma diferencia (pasa con el éxito y pocas tareas), el IC colapsa.
             p=2 * t.sf(abs(efecto) / ee) if ee > 0 else float(efecto == 0),
+            valor_unico=valores[0] if tipo == 'proporcion' and len(valores) == 1 else np.nan,
         ))
     facts = pd.DataFrame(filas)
     facts['q'] = stats.false_discovery_control(facts.p)
     margen = facts.tipo.map(MARGEN)
     equivalente = (facts.ic90_inf > -margen) & (facts.ic90_sup < margen)
     facts['estado'] = np.select([facts.q < alfa, equivalente], ['diferencia', 'equivalencia'], 'no concluyente')
+    facts.loc[facts.valor_unico.notna(), 'estado'] = 'no concluyente'
     facts['texto'] = [redactar(f, a, b) for f in facts.itertuples()]
     return facts
 
@@ -74,6 +81,10 @@ def redactar(f, a, b):
     nombre, plural = NOMBRES[f.metrica]
     n = 'n' if plural else ''
     unidad = ' %' if f.tipo == 'log' else ' puntos'
+    if not np.isnan(f.valor_unico):
+        cuantas = 'todas las corridas de las dos versiones resolvieron' if f.valor_unico else \
+            'ninguna corrida de las dos versiones resolvió'
+        return f'No se puede comparar {nombre} de {a} a {b}: {cuantas} su tarea ({f.n_tareas} tareas).'
     if f.estado == 'diferencia':
         verbo = 'sube' if f.efecto > 0 else 'baja'
         return (f'De {a} a {b}, {nombre} {verbo}{n} {_valor(f, f.efecto, signo=False)}{unidad} '

@@ -44,7 +44,7 @@ Todos usan una semilla fija. Los resúmenes quedan en `resultados/`. Las tablas 
 
 La comparación es pareada por tarea. Cada métrica se promedia por tarea y versión, y la diferencia se calcula dentro de cada tarea. Las métricas positivas van en escala logarítmica, así que el efecto es un cambio relativo (el cociente de las medias geométricas). El éxito se compara en puntos.
 
-Hay diferencia cuando el test t pareado rechaza después de corregir por Benjamini-Hochberg entre las seis métricas (q < 0,05). Hay equivalencia cuando no hay diferencia y el IC 90 % cae dentro del margen: ±10 % en las métricas continuas y ±5 puntos en el éxito. Si se cumplen las dos condiciones, gana la diferencia. Los intervalos no se ajustan por multiplicidad.
+Hay diferencia cuando el test t pareado rechaza después de corregir por Benjamini-Hochberg entre las seis métricas (q < 0,05). Hay equivalencia cuando no hay diferencia y el IC 90 % cae dentro del margen: ±10 % en las métricas continuas y ±5 puntos en el éxito. Si se cumplen las dos condiciones, gana la diferencia. Si en el éxito todas las corridas de las dos versiones dan lo mismo (todas resueltas o ninguna), no hay variación para estimar el intervalo y el fact queda no concluyente. Los intervalos no se ajustan por multiplicidad.
 
 ### Validación con DeepSWE
 

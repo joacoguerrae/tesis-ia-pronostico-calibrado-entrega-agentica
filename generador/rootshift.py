@@ -6,6 +6,7 @@ Rootshift:
 
 - `telemetry.jsonl` y `outcomes.jsonl`: el ledger de esa corrida;
 - `eval-reports/index.jsonl`: una línea por cada vez que se corrió la eval (lo escribe run-eval.mjs);
+- `eval-post-run-independiente/index.jsonl` (opcional): la eval corrida aparte sobre el `main` final;
 - `claude-session.stream.jsonl` (opcional): la salida de `claude -p`, de donde sale el costo.
 
 Cómo se arma cada columna:
@@ -15,8 +16,9 @@ Cómo se arma cada columna:
 - tarea: el `target` del outcome. Si el target no es una story (pasó en un piloto, donde quedó el id
   de la capability), se toma la story de la eval que se corrió, con el diccionario `eval_a_story`.
 - repeticion: el orden de la corrida dentro de su versión y tarea, por hora de inicio.
-- exito: 1 si el outcome es `done` y la última eval quedó en `pass`, sin archivos modificados y sin
-  tocar las evals. También quedan los escenarios pasados y totales de esa última eval.
+- exito: 1 si el outcome es `done` y la eval quedó en `pass`, sin archivos modificados y sin tocar las
+  evals. Se usa la medición independiente sobre el `main` final si está; si no, la última eval del loop,
+  que puede haber corrido en la rama de la story antes del merge. También quedan los escenarios.
 - tokens y pasos: de la fila `effort` con `scope: session`. Esa fila ya incluye a los subagentes: sus
   tokens coinciden con el `modelUsage` de Claude Code y sus mensajes con los del agente principal más los
   subagentes. Las filas con `scope: agent` son el detalle por subagente y no se suman, porque se
@@ -78,7 +80,8 @@ def corrida(carpeta, eval_a_story=None):
     sesion = sesion[0]
     agentes = [e for e in telemetria if e['kind'] == 'effort' and e.get('scope') == 'agent']
     evals = _jsonl(carpeta / 'eval-reports' / 'index.jsonl')
-    ultima = evals[-1] if evals else {}
+    independiente = _jsonl(carpeta / 'eval-post-run-independiente' / 'index.jsonl')
+    ultima = (independiente or evals or [{}])[-1]
     tarea, tarea_por_eval = _tarea(outcome, evals, eval_a_story or {})
 
     eval_ok = (ultima.get('verdict') == 'pass' and not ultima.get('dirty') and ultima.get('tamper_ok', True))
@@ -101,6 +104,7 @@ def corrida(carpeta, eval_a_story=None):
         evals_corridas=len(evals),
         eval_commit=ultima.get('app_commit'),
         eval_rama=ultima.get('app_branch'),
+        eval_independiente=bool(independiente),
         rebotes=outcome.get('bounces'),
         rondas_de_revision=max((a.get('review_round') or 0 for a in agentes), default=0),
         subagentes=len(agentes),

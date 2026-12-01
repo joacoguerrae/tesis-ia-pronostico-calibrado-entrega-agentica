@@ -18,6 +18,8 @@ La validación usa los datos públicos de DeepSWE. Las corridas del banco propio
 | `potencia.py` | Potencia del test y menor efecto detectable. |
 | `tamano.py` | Valida la fórmula de potencia y calcula cuántas tareas y corridas hacen falta. |
 | `piloto.py` | Resume el piloto del banco: controles, dificultad, costo, ruido y presupuesto de cada diseño. |
+| `rootshift.py` | Pasa las corridas de Rootshift (una story entregada por corrida: ledger, reportes de la eval y stream de Claude Code) al formato común. |
+| `piloto_rootshift.py` | Resume un piloto de Rootshift: controles, ruido entre repeticiones y presupuesto de cada diseño. |
 | `tests/` | Propiedades que el generador cumple por construcción. |
 
 ## Cómo correrlo

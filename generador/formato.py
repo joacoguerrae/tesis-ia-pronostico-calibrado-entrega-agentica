@@ -14,6 +14,16 @@ METRICAS = {
     'duracion_s': 'log',
 }
 
+# Dirección en la que cada métrica mejora: +1 si conviene que suba, -1 si conviene que baje.
+MEJORA = {
+    'exito': 1,
+    'costo_usd': -1,
+    'tokens_entrada': -1,
+    'tokens_salida': -1,
+    'pasos': -1,
+    'duracion_s': -1,
+}
+
 
 def validar(df):
     faltan = set(COLUMNAS) - set(df.columns)

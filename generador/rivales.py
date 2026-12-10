@@ -5,7 +5,8 @@ import numpy as np
 import pandas as pd
 from scipy import stats
 
-from formato import METRICAS
+from formato import MEJORA, METRICAS
+from generador import EFICIENCIA, combinar
 
 
 def diferencia_de_medias(df, a, b):
@@ -26,6 +27,23 @@ def diferencia_de_medias(df, a, b):
         filas.append(dict(metrica=m, efecto=efecto,
                           estado='diferencia' if abs(efecto) >= margen else 'sin cambio'))
     return pd.DataFrame(filas)
+
+
+def veredicto_de_medias(df, a, b):
+    """La calificación de las plataformas (mejora, regresión, trade-off o empate), sin inferencia.
+
+    Como Braintrust: cada métrica cuyo promedio cambia más que el margen es una mejora o una
+    regresión según su dirección, y la comparación se califica con eso. Usa la misma regla de
+    combinación que el generador, sobre las mismas métricas de eficiencia, para que la
+    diferencia esté solo en la estadística: "sin cambio" cuenta como no peor, no mejor e igual.
+    """
+    medias = diferencia_de_medias(df, a, b).set_index('metrica').loc[EFICIENCIA]
+    dif = (medias.estado == 'diferencia').to_numpy()
+    bueno = medias.index.map(MEJORA).to_numpy() * medias.efecto.to_numpy()
+    c = pd.DataFrame(dict(mejor=dif & (bueno > 0), peor=dif & (bueno < 0),
+                          no_peor=~dif, no_mejor=~dif, igual=~dif), index=medias.index)
+    v, afirma = combinar(c)
+    return dict(veredicto=v, afirma=afirma)
 
 
 @lru_cache(maxsize=None)

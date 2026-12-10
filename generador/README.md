@@ -1,6 +1,6 @@
 # Generador de facts
 
-Compara dos versiones de un agente a partir de corridas repetidas sobre las mismas tareas. Devuelve un fact por métrica: éxito, costo, tokens de entrada y de salida, pasos y duración. Cada fact trae su estado (diferencia, equivalencia o no concluyente), su intervalo y un texto armado con plantillas.
+Compara dos versiones de un agente a partir de corridas repetidas sobre las mismas tareas. Devuelve un fact por métrica: éxito, costo, tokens de entrada y de salida, pasos y duración. Cada fact trae su estado (diferencia, equivalencia o no concluyente), su intervalo y un texto armado con plantillas. Los facts de eficiencia (costo, tokens, pasos y duración) se combinan en un veredicto: una versión domina a la otra, hay un trade-off, son equivalentes o no hay conclusión. El éxito se informa aparte, como guarda.
 
 La validación usa los datos públicos de DeepSWE. Las corridas del banco propio (`../banco`) se leen con `claude_code.py`.
 
@@ -9,10 +9,10 @@ La validación usa los datos públicos de DeepSWE. Las corridas del banco propio
 | Archivo | Qué hace |
 |---|---|
 | `formato.py` | Formato común: una fila por corrida, con versión, tarea, repetición y las seis métricas. |
-| `generador.py` | Compara dos versiones y devuelve los facts. |
+| `generador.py` | Compara dos versiones y devuelve los facts y el veredicto. |
 | `deepswe.py` | Pasa el `trials.json` de DeepSWE al formato común. |
 | `claude_code.py` | Pasa las corridas del banco al formato común, con una tabla por llamada al modelo y otra por uso de herramienta. |
-| `rivales.py` | Diferencia de medias y tests de agentrial, los dos métodos contra los que se compara el generador. |
+| `rivales.py` | Diferencia de medias y tests de agentrial, los dos métodos contra los que se compara el generador, y la calificación de las plataformas (mejora, regresión, trade-off o empate), rival del veredicto. |
 | `aa_deepswe.py` | Comparaciones A/A y efectos plantados sobre DeepSWE, con el generador y los rivales. |
 | `intervalos.py` | Intervalos del 95 % de cada medida de evaluación, contra los criterios del capítulo 4. |
 | `potencia.py` | Potencia del test y menor efecto detectable. |
@@ -44,7 +44,7 @@ python potencia_exito.py
 PYTHONUTF8=1 python aa_banco.py   # unos 2 minutos
 ```
 
-Todos usan una semilla fija. Los resúmenes quedan en `resultados/`. Las tablas por informe (`aa.csv`, `plantados.csv`, `diferencias.npz`) pesan decenas de MB y no se suben: las regenera `aa_deepswe.py`.
+Todos usan una semilla fija. Los resúmenes quedan en `resultados/`. Las tablas por informe (`aa.csv`, `plantados.csv`, `veredictos.csv`, `diferencias.npz`) pesan decenas de MB y no se suben: las regenera `aa_deepswe.py`.
 
 ## Método
 
@@ -52,11 +52,31 @@ La comparación es pareada por tarea. Cada métrica se promedia por tarea y vers
 
 Hay diferencia cuando el test t pareado rechaza después de corregir por Benjamini-Hochberg entre las seis métricas (q < 0,05). Hay equivalencia cuando no hay diferencia y el IC 90 % cae dentro del margen: ±10 % en las métricas continuas y ±5 puntos en el éxito. Si se cumplen las dos condiciones, gana la diferencia. Si en el éxito todas las corridas de las dos versiones dan lo mismo (todas resueltas o ninguna), no hay variación para estimar el intervalo y el fact queda no concluyente. Los intervalos no se ajustan por multiplicidad.
 
+### Veredicto
+
+El veredicto tiene dos partes, según los roles de las métricas de la sección 2.3: la eficiencia, que se busca mejorar, y el éxito, que funciona como guarda.
+
+**Eficiencia.** En el costo, los tokens, los pasos y la duración conviene bajar. Con los facts, cada una de esas métricas de B frente a A es:
+
+- mejor o peor, si hay diferencia en la dirección buena o en la mala;
+- no peor, si no hay diferencia y el límite del IC 90 % del lado malo queda dentro del margen (no inferioridad);
+- no mejor, lo mismo del lado bueno.
+
+El veredicto es trade-off si hay métricas mejores y peores; B domina si alguna es mejor y todas las demás son mejores o no peores; A domina, al revés; equivalentes si todas son equivalencias; y sin conclusión en cualquier otro caso.
+
+**Guarda del éxito.** El éxito no entra en la eficiencia. Se informa aparte con su margen de 5 puntos: mejora, empeora, equivalente, no empeora, no mejora, sin variación (todas las corridas resolvieron, o ninguna) o incierto. Así la duda sobre el éxito queda escrita, pero no bloquea lo que se sabe de la eficiencia. Con el éxito dentro de la dominancia, en DeepSWE casi no aparecían dominancias: con 113 tareas el éxito no alcanza la precisión para descartar cambios de 5 puntos. "Domina en eficiencia" no es "es mejor": si la guarda no descarta que el éxito haya bajado, la elección queda para quien decide.
+
+El veredicto es una función de los facts: no agrega tests. Cada veredicto afirma algo sobre cada métrica de eficiencia (la dirección en las mejores y peores, el margen en las demás), y es falso si alguna de esas afirmaciones lo es. La guarda es falsa si su estado contradice el efecto real en el éxito. Sin un fact de diferencia no hay dominancia ni trade-off, así que en una A/A los veredictos falsos no superan a los informes con algún fact falso.
+
+El rival es la calificación que hacen plataformas como Braintrust: una métrica de eficiencia cuyo promedio cambia más que el margen es una mejora o una regresión, y la comparación se califica con la misma regla. "Sin cambio" cuenta como no peor, no mejor e igual, así que la única diferencia con el generador es la estadística.
+
 ### Validación con DeepSWE
 
 En las comparaciones A/A, las cuatro corridas de cada tarea se parten dos contra dos. En el corte principal, cada mitad lleva una de las dos primeras corridas y una de las dos últimas. El corte por orden de corrida, primeras contra últimas, se informa aparte como prueba de estrés.
 
 En los efectos plantados, las métricas continuas de la mitad B se multiplican por un factor de 1,05 a 1,50, así que el efecto real es exacto. En los pasos no se redondea. En el éxito se convierten al azar éxitos en fallas, o al revés, con la probabilidad que produce un cambio de 5 a 30 puntos. Esa probabilidad sale de la tasa observada, así que ahí el efecto real es aproximado: su error típico es de 2,7 % del efecto con 113 tareas y de 7,1 % con 15.
+
+Para el veredicto, con un efecto plantado en una métrica de eficiencia el correcto es una dominancia, y con uno en el éxito la guarda tiene que informarlo como mejora o empeora. Además se plantan efectos opuestos en dos métricas (costo y duración, o tokens de salida y pasos): B mejora una y empeora la otra en la misma proporción, de 10 % a 50 %, y el correcto es un trade-off. Se generan después de los demás informes, para no cambiar sus sorteos, y no entran en `intervalos.py`.
 
 Los rivales son dos. Uno es la diferencia de medias, con el mismo umbral que el margen. El otro son los tests de `agentrial snapshot check`, reimplementados del commit 0c8ef03 de su repositorio. Por tarea aplican Fisher al éxito y Mann-Whitney al costo y la duración, con Benjamini-Hochberg entre todos los tests. Del costo y la duración solo informan las subas. Los tokens y los pasos, que agentrial no mira, se tratan como el costo. Ninguno de los dos rivales declara equivalencia.
 

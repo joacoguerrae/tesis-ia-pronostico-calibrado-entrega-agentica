@@ -17,6 +17,8 @@ La validación usa los datos públicos de DeepSWE. Las corridas del banco propio
 | `intervalos.py` | Intervalos del 95 % de cada medida de evaluación, contra los criterios del capítulo 4. |
 | `potencia.py` | Potencia del test y menor efecto detectable. |
 | `tamano.py` | Valida la fórmula de potencia y calcula cuántas tareas y corridas hacen falta. |
+| `potencia_exito.py` | Menor efecto detectable en el éxito y cuántas tareas con éxito intermedio hacen falta. |
+| `aa_banco.py` | A/A del banco simulado con el ruido real de sus corridas: precisión, deriva, cortes y pendiente por ronda. |
 | `piloto.py` | Resume el piloto del banco: controles, dificultad, costo, ruido y presupuesto de cada diseño. |
 | `rootshift.py` | Pasa las corridas de Rootshift (una story entregada por corrida: ledger, reportes de la eval y stream de Claude Code) al formato común. |
 | `piloto_rootshift.py` | Resume un piloto de Rootshift: controles, ruido entre repeticiones y presupuesto de cada diseño. |
@@ -38,6 +40,8 @@ python aa_deepswe.py   # unos 13 minutos
 python tamano.py
 python intervalos.py
 python piloto.py ../banco/corridas/piloto-8-tareas
+python potencia_exito.py
+PYTHONUTF8=1 python aa_banco.py   # unos 2 minutos
 ```
 
 Todos usan una semilla fija. Los resúmenes quedan en `resultados/`. Las tablas por informe (`aa.csv`, `plantados.csv`, `diferencias.npz`) pesan decenas de MB y no se suben: las regenera `aa_deepswe.py`.

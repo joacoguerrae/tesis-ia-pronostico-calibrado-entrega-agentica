@@ -22,6 +22,7 @@ La validación usa los datos públicos de DeepSWE. Las corridas del banco propio
 | `piloto.py` | Resume el piloto del banco: controles, dificultad, costo, ruido y presupuesto de cada diseño. |
 | `rootshift.py` | Pasa las corridas de Rootshift (una story entregada por corrida: ledger, reportes de la eval y stream de Claude Code) al formato común. |
 | `piloto_rootshift.py` | Resume un piloto de Rootshift: controles, ruido entre repeticiones y presupuesto de cada diseño. |
+| `comparar.py` | Compara dos brazos de un experimento de Rootshift (por ejemplo A contra A', el control A/A, y A contra B) y escribe el informe en markdown y JSON, con los controles del diseño. |
 | `tests/` | Propiedades que el generador cumple por construcción. |
 
 ## Cómo correrlo
@@ -43,6 +44,14 @@ python piloto.py ../banco/corridas/piloto-8-tareas
 python potencia_exito.py
 PYTHONUTF8=1 python aa_banco.py   # unos 2 minutos
 ```
+
+Para comparar los brazos de un experimento de Rootshift, con una subcarpeta por corrida y el brazo anotado en `run-start.json`:
+
+```
+python comparar.py <carpeta> --a A --b "A'" --b B --salida <informes>
+```
+
+Cada `--b` es un informe contra `--a`. El campo del brazo se cambia con `--campo-brazo` (por defecto `arm`) y el de la base con `--campo-base` (por defecto `base`). Una corrida que no corrió queda afuera y se lista; una con error, sin brazo o con un subagente en otro modelo frena el informe (el comando devuelve 2) hasta que se arregle o se excluya con `--excluir corrida=motivo`, y el motivo queda escrito. Los controles de entorno, pin, base, reps, orden intercalado y costo salen en el informe como ok, NO o sin dato, y no frenan.
 
 Todos usan una semilla fija. Los resúmenes quedan en `resultados/`. Las tablas por informe (`aa.csv`, `plantados.csv`, `veredictos.csv`, `diferencias.npz`) pesan decenas de MB y no se suben: las regenera `aa_deepswe.py`.
 

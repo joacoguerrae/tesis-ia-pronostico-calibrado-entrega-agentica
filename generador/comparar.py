@@ -1,0 +1,366 @@
+"""Compara dos brazos de un experimento de Rootshift y escribe el informe en markdown y JSON.
+
+Uso:
+
+    python comparar.py <carpeta> --a A --b B [--b A2 ...] [--salida <carpeta>]
+                       [--campo-brazo arm] [--campo-base base]
+                       [--excluir <corrida>=<motivo> ...] [--eval-a-story <eval>=<story> ...]
+
+`<carpeta>` tiene una subcarpeta por corrida, tal como la entrega el harness. Cada `--b` es una
+comparación contra `--a`: con tres brazos (A, A' y B) se pide `--a A --b A' --b B` y salen dos informes.
+
+Se compara por brazo, no por versión: A y A' son la misma versión (el control A/A) y hay que poder
+separarlas. El brazo es la etiqueta que anota el harness en `run-start.json` (o, si no está, en el evento
+run-start de la telemetría), en el campo `--campo-brazo`. La versión de cada brazo se muestra al lado.
+
+Qué pasa con cada corrida (regla fijada antes de ver datos):
+- entra: se leyó bien, es de uno de los dos brazos y usó el modelo declarado. Una corrida que falla la
+  eval entra con éxito 0 y sus métricas: fallar es un resultado, no un motivo para sacarla.
+- no corrió: no hay outcome del delivery loop (se cayó antes de empezar). Queda afuera y se lista.
+- excluida: la sacó a mano quien analiza, con `--excluir corrida=motivo`. El motivo queda en el informe.
+- error, sin brazo o modelo distinto: la corrida existe pero no se puede usar tal cual. Frenan el
+  informe hasta que se arregle el dato o se excluya la corrida con su motivo; nunca se descartan solas.
+
+Los controles (mismo entorno, mismo pin y misma base por story, stories y reps parejas, orden
+intercalado, costo presente) no frenan: salen en el informe como ok, NO o sin dato.
+
+La comparación es la de `generador.comparar` y `generador.veredicto`, sin cambios.
+"""
+import argparse
+import json
+import math
+import re
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+import generador
+import rootshift
+from formato import COLUMNAS, METRICAS
+
+CAMPO_BRAZO = 'arm'
+CAMPO_BASE = 'base'
+BLOQUEAN = ('error', 'sin brazo', 'modelo distinto')
+NOMBRE_METRICA = {m: generador.NOMBRES[m][0] for m in METRICAS}
+
+
+# --- Carga ---------------------------------------------------------------------------------------------
+
+def _run_start(carpeta):
+    """Lo que anota el harness al arrancar: `run-start.json` y, debajo, el run-start de la telemetría."""
+    datos = {}
+    tel = next((e for e in rootshift._jsonl(carpeta / 'telemetry.jsonl') if e.get('kind') == 'run-start'), None)
+    if tel:
+        datos.update(tel)
+    archivo = carpeta / 'run-start.json'
+    if archivo.exists():
+        datos.update(json.loads(archivo.read_text()))
+    return datos
+
+
+def leer_corridas(carpeta, campo_brazo=CAMPO_BRAZO, campo_base=CAMPO_BASE, excluir=None, eval_a_story=None):
+    """Una fila por subcarpeta, con su brazo, su estado y, si se pudo leer, sus métricas."""
+    excluir = excluir or {}
+    filas = []
+    for d in sorted(p for p in Path(carpeta).iterdir() if p.is_dir()):
+        inicio = _run_start(d)
+        fila = dict(corrida=d.name, brazo=inicio.get(campo_brazo), base=inicio.get(campo_base),
+                    estado='entra', motivo='')
+        outcomes = [o for o in rootshift._jsonl(d / 'outcomes.jsonl')
+                    if o.get('loop') == 'capability-delivery-loop']
+        if not outcomes:
+            fila.update(estado='no corrió', motivo='sin outcome del delivery loop')
+        else:
+            try:
+                fila.update(rootshift.corrida(d, eval_a_story))
+            except Exception as e:  # el motivo va al informe; la corrida no se descarta en silencio
+                fila.update(estado='error', motivo=f'{type(e).__name__}: {e}')
+        if d.name in excluir:
+            fila.update(estado='excluida', motivo=excluir[d.name])
+        elif fila['estado'] == 'entra' and fila['brazo'] is None:
+            fila.update(estado='sin brazo', motivo=f'el run-start no trae el campo {campo_brazo!r}')
+        elif fila['estado'] == 'entra' and not fila.get('modelo_ok', True):
+            fila.update(estado='modelo distinto',
+                        motivo=f"vistos {fila['modelos_vistos'] or 'ninguno'}; "
+                               f"{fila['subagentes_otro_modelo_detalle'] or 'la sesión'}")
+        filas.append(fila)
+    if not filas:
+        raise ValueError(f'{carpeta}: no hay subcarpetas de corridas')
+    df = pd.DataFrame(filas)
+    for c in ['tarea', 'inicio', 'version'] + list(METRICAS):
+        if c not in df:
+            df[c] = np.nan
+    return df
+
+
+# --- Controles -----------------------------------------------------------------------------------------
+
+def _control(nombre, ok, detalle=''):
+    return dict(control=nombre, ok=ok, detalle=detalle)
+
+
+def _uno_por_story(x, col, nombre, falta):
+    if x[col].isna().all():
+        return _control(nombre, None, falta)
+    distintos = x.groupby('tarea')[col].nunique(dropna=False)
+    malas = distintos[distintos > 1].index.tolist()
+    if malas:
+        return _control(nombre, False, 'distinto entre corridas en: ' + ', '.join(malas))
+    return _control(nombre, True)
+
+
+def controles(usadas, a, b, campo_base=CAMPO_BASE):
+    x = usadas
+    res = []
+
+    versiones = x.groupby('brazo').version.unique()
+    varias = [f"{br}: {', '.join(v)}" for br, v in versiones.items() if len(v) > 1]
+    res.append(_control('una sola versión por brazo', not varias, '; '.join(varias)))
+
+    detalle = []
+    for col, nombre in [('rootshift', 'Rootshift'), ('claude_code', 'Claude Code')]:
+        valores = x.groupby('brazo')[col].unique()
+        if x[col].nunique(dropna=False) > 1:
+            detalle.append(f"{nombre}: " + '; '.join(f"{br} {', '.join(map(str, v))}" for br, v in valores.items()))
+    res.append(_control('mismo Rootshift y mismo Claude Code en los dos brazos', not detalle, '; '.join(detalle)))
+
+    res.append(_uno_por_story(x, 'eval_pin', 'mismo pin de evals por story',
+                              'los reportes de la eval no traen el pin'))
+    res.append(_uno_por_story(x, 'base', 'misma base por story',
+                              f'el run-start no trae el campo {campo_base!r}'))
+
+    reps = x.groupby(['tarea', 'brazo']).size().unstack('brazo').reindex(columns=[a, b])
+    solas = reps.index[reps.isna().any(axis=1)].tolist()
+    res.append(_control('cada story tiene corridas de los dos brazos', not solas,
+                        ('quedan afuera: ' + ', '.join(solas)) if solas else ''))
+    pares = reps.dropna()
+    disparejas = [f'{t} ({int(r[a])} contra {int(r[b])})' for t, r in pares.iterrows() if r[a] != r[b]]
+    res.append(_control('misma cantidad de reps por brazo en cada story', not disparejas, ', '.join(disparejas)))
+
+    seguidas = []
+    for t, g in x[x.tarea.isin(pares.index)].groupby('tarea'):
+        ia, ib = g[g.brazo == a].inicio, g[g.brazo == b].inicio
+        if ia.max() < ib.min() or ib.max() < ia.min():
+            seguidas.append(t)
+    res.append(_control('orden intercalado: en ninguna story un brazo corrió entero antes que el otro',
+                        not seguidas, ('un brazo entero antes que el otro en: ' + ', '.join(seguidas)) if seguidas else ''))
+
+    sin_costo = x.corrida[x.costo_usd.isna()].tolist()
+    res.append(_control('todas las corridas tienen costo', not sin_costo, ', '.join(sin_costo)))
+    return res
+
+
+# --- Comparación ---------------------------------------------------------------------------------------
+
+def _commit():
+    try:
+        raiz = Path(__file__).resolve().parent
+        h = subprocess.run(['git', 'rev-parse', '--short', 'HEAD'], cwd=raiz, capture_output=True, text=True,
+                           check=True).stdout.strip()
+        sucio = subprocess.run(['git', 'status', '--porcelain', '--', '.'], cwd=raiz, capture_output=True,
+                               text=True, check=True).stdout.strip()
+        return h + ('-sucio' if sucio else '')
+    except Exception:
+        return None
+
+
+def _cambio(f, v):
+    """El efecto en la unidad del texto: % para las métricas en log, puntos para el éxito."""
+    if v is None or (isinstance(v, float) and math.isnan(v)):
+        return None
+    return (math.exp(v) - 1) * 100 if f['tipo'] == 'log' else v * 100
+
+
+def comparar(corridas, a, b, campo_base=CAMPO_BASE, carpeta=None):
+    """Resultado de comparar el brazo b contra el a: controles, corridas, facts y veredicto."""
+    corridas = corridas.copy()
+    # Las de brazo desconocido también: podrían ser de esta comparación.
+    propias = corridas[corridas.brazo.isin([a, b]) | corridas.brazo.isna()]
+    usadas = propias[(propias.estado == 'entra')].copy()
+    bloqueos = [f"{r.corrida}: {r.estado} ({r.motivo})" for r in propias.itertuples() if r.estado in BLOQUEAN]
+    for br in (a, b):
+        if not (usadas.brazo == br).any():
+            bloqueos.append(f'el brazo {br!r} no tiene corridas que entren')
+
+    res = dict(
+        a=a, b=b, carpeta=str(carpeta) if carpeta else None,
+        fecha=datetime.now(timezone.utc).isoformat(timespec='seconds'),
+        generador_commit=_commit(),
+        parametros=dict(alfa=generador.ALFA, margen_eficiencia_pct=10, margen_exito_puntos=5,
+                        ic='95 % para la diferencia; 90 % para equivalencia y no inferioridad',
+                        test='t pareado por story, Benjamini-Hochberg entre las seis métricas'),
+        otros_brazos=sorted(map(str, corridas.brazo[~corridas.brazo.isin([a, b]) & corridas.brazo.notna()].unique())),
+        bloqueos=bloqueos, controles=[], versiones={}, facts=[], veredicto=None,
+    )
+    if not usadas.empty:
+        usadas['inicio'] = pd.to_datetime(usadas.inicio)
+        usadas = usadas.sort_values('inicio')
+        usadas['repeticion'] = usadas.groupby(['brazo', 'tarea']).cumcount() + 1
+        res['controles'] = controles(usadas, a, b, campo_base)
+        res['versiones'] = {br: sorted(usadas.version[usadas.brazo == br].unique()) for br in (a, b)}
+        propias = propias.merge(usadas[['corrida', 'repeticion']], on='corrida', how='left')
+    res['corridas'] = [
+        dict(corrida=r.corrida, run_id=getattr(r, 'run_id', None), brazo=r.brazo, tarea=r.tarea,
+             repeticion=getattr(r, 'repeticion', None), estado=r.estado, motivo=r.motivo,
+             **{m: getattr(r, m) for m in METRICAS})
+        for r in propias.sort_values(['brazo', 'tarea', 'corrida'], na_position='last').itertuples()]
+    if bloqueos:
+        return res
+
+    pareadas = usadas.groupby('tarea').brazo.nunique()
+    usadas = usadas[usadas.tarea.isin(pareadas.index[pareadas == 2])]
+    if usadas.empty:
+        res['bloqueos'].append('ninguna story tiene corridas de los dos brazos')
+        return res
+    df = usadas.assign(version=usadas.brazo)[COLUMNAS]
+    facts = generador.comparar(df, a, b)
+    v = generador.veredicto(facts, a, b)
+    for f in facts.to_dict('records'):
+        con_dato = usadas[usadas[f['metrica']].notna()]
+        # Sin variación (todas resueltas o ninguna) no hay intervalo: el 0 a 0 no es una medición.
+        sin_variacion = not math.isnan(f['valor_unico'])
+        legible = (lambda v: None) if sin_variacion else (lambda v: _cambio(f, v))
+        res['facts'].append(dict(
+            metrica=f['metrica'], nombre=NOMBRE_METRICA[f['metrica']], tipo=f['tipo'], estado=f['estado'],
+            n_tareas=f['n_tareas'], efecto=f['efecto'], ic_inf=f['ic_inf'], ic_sup=f['ic_sup'],
+            ic90_inf=f['ic90_inf'], ic90_sup=f['ic90_sup'], p=f['p'], q=f['q'],
+            unidad='%' if f['tipo'] == 'log' else 'puntos', sin_variacion=sin_variacion,
+            cambio=legible(f['efecto']), cambio_ic_inf=legible(f['ic_inf']),
+            cambio_ic_sup=legible(f['ic_sup']), texto=f['texto'],
+            run_ids={br: sorted(con_dato.run_id[con_dato.brazo == br]) for br in (a, b)},
+        ))
+    res['veredicto'] = dict(v, afirma={m: x for m, x in v['afirma'].items()})
+    return res
+
+
+# --- Salidas -------------------------------------------------------------------------------------------
+
+def _limpio(x):
+    """Lo deja listo para JSON: sin NaN, sin tipos de numpy ni de pandas."""
+    if isinstance(x, dict):
+        return {str(k): _limpio(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [_limpio(v) for v in x]
+    if isinstance(x, (np.bool_, bool)):
+        return bool(x)
+    if isinstance(x, (np.integer,)):
+        return int(x)
+    if isinstance(x, (np.floating, float)):
+        return None if math.isnan(x) else float(x)
+    if isinstance(x, pd.Timestamp):
+        return x.isoformat()
+    if x is pd.NaT:
+        return None
+    return x
+
+
+def a_json(res):
+    return json.dumps(_limpio(res), ensure_ascii=False, indent=2) + '\n'
+
+
+def _num(v, decimales=1, signo=True):
+    if v is None or (isinstance(v, float) and math.isnan(v)):
+        return '–'
+    return f'{v:{"+" if signo else ""}.{decimales}f}'.replace('.', ',')
+
+
+def _ok(c):
+    return {True: 'ok', False: '**NO**', None: 'sin dato'}[c['ok']]
+
+
+def _tabla(encabezado, filas):
+    lineas = ['| ' + ' | '.join(encabezado) + ' |', '|' + '---|' * len(encabezado)]
+    lineas += ['| ' + ' | '.join(str(c).replace('|', '\\|') for c in f) + ' |' for f in filas]
+    return lineas
+
+
+def a_markdown(res):
+    a, b = res['a'], res['b']
+    l = [f'# Comparación: {a} contra {b}', '']
+    l += [f"Generado el {res['fecha']} con el generador en `{res['generador_commit'] or 'sin commit'}`"
+          + (f" a partir de `{res['carpeta']}`." if res['carpeta'] else '.'), '']
+    if res['versiones']:
+        l += [f"- **{br}**: {', '.join(v)}" for br, v in res['versiones'].items()] + ['']
+
+    if res['bloqueos']:
+        l += ['## No se comparó', '',
+              'Hay corridas que no se pueden usar tal cual. Arreglá el dato o excluí la corrida con '
+              '`--excluir corrida=motivo`:', '']
+        l += [f'- {x}' for x in res['bloqueos']] + ['']
+    else:
+        v = res['veredicto']
+        l += ['## Resultado', '', f"- **Eficiencia ({v['veredicto']}).** {v['texto']}",
+              f"- **Éxito ({v['guarda']}).** {v['texto_guarda']}", '', '## Facts', '']
+        l += [f"- {f['texto']}" for f in res['facts']] + ['']
+        l += _tabla(['Métrica', 'Estado', 'Cambio', 'IC 95 %', 'q', 'Stories'],
+                    [[f['nombre'], 'sin variación' if f['sin_variacion'] else f['estado'],
+                      '–' if f['sin_variacion'] else f"{_num(f['cambio'])} {f['unidad']}",
+                      '–' if f['sin_variacion'] else f"{_num(f['cambio_ic_inf'])} a {_num(f['cambio_ic_sup'])}",
+                      _num(f['q'], 3, signo=False), f['n_tareas']] for f in res['facts']]) + ['']
+
+    if res['controles']:
+        l += ['## Controles', '']
+        l += _tabla(['Control', 'Resultado', 'Detalle'],
+                    [[c['control'], _ok(c), c['detalle']] for c in res['controles']]) + ['']
+
+    l += ['## Corridas', '']
+    l += _tabla(['Corrida', 'Brazo', 'Story', 'Rep', 'Estado', 'Éxito', 'Costo (USD)', 'Duración (s)', 'Motivo'],
+                [[c['corrida'], c['brazo'] or '–', c['tarea'] if isinstance(c['tarea'], str) else '–',
+                  '–' if c['repeticion'] is None or (isinstance(c['repeticion'], float) and math.isnan(c['repeticion']))
+                  else int(c['repeticion']),
+                  c['estado'], _num(c['exito'], 0, signo=False), _num(c['costo_usd'], 2, signo=False),
+                  _num(c['duracion_s'], 0, signo=False), c['motivo']] for c in res['corridas']]) + ['']
+    if res['otros_brazos']:
+        l += [f"Corridas de otros brazos, que no entran en esta comparación: {', '.join(res['otros_brazos'])}.", '']
+
+    p = res['parametros']
+    l += ['## Método', '',
+          f"{p['test'][0].upper() + p['test'][1:]}, con alfa {_num(p['alfa'], 2, signo=False)}. "
+          f"IC {p['ic']}. Márgenes de equivalencia: ±{p['margen_eficiencia_pct']} % en las métricas de "
+          f"eficiencia y ±{p['margen_exito_puntos']} puntos en el éxito. El veredicto de eficiencia combina "
+          'costo, tokens, pasos y duración; el éxito se informa aparte, como guarda.', '']
+    return '\n'.join(l)
+
+
+def _slug(x):
+    return re.sub(r'[^\w-]+', '_', x)
+
+
+def _pares(lista):
+    return dict(x.split('=', 1) for x in lista or [])
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
+    ap.add_argument('carpeta', type=Path)
+    ap.add_argument('--a', required=True, help='brazo de referencia')
+    ap.add_argument('--b', required=True, action='append', help='brazo a comparar (se puede repetir)')
+    ap.add_argument('--salida', type=Path, help='carpeta de los informes (por defecto, la de las corridas)')
+    ap.add_argument('--campo-brazo', default=CAMPO_BRAZO)
+    ap.add_argument('--campo-base', default=CAMPO_BASE)
+    ap.add_argument('--excluir', action='append', metavar='CORRIDA=MOTIVO')
+    ap.add_argument('--eval-a-story', action='append', metavar='EVAL=STORY')
+    args = ap.parse_args(argv)
+
+    corridas = leer_corridas(args.carpeta, args.campo_brazo, args.campo_base,
+                             _pares(args.excluir), _pares(args.eval_a_story))
+    salida = args.salida or args.carpeta
+    salida.mkdir(parents=True, exist_ok=True)
+    bloqueado = False
+    for b in args.b:
+        res = comparar(corridas, args.a, b, args.campo_base, args.carpeta)
+        nombre = f'informe_{_slug(args.a)}_vs_{_slug(b)}'
+        (salida / f'{nombre}.md').write_text(a_markdown(res), encoding='utf-8')
+        (salida / f'{nombre}.json').write_text(a_json(res), encoding='utf-8')
+        estado = 'NO SE COMPARÓ' if res['bloqueos'] else res['veredicto']['veredicto']
+        print(f'{args.a} contra {b}: {estado} -> {salida / nombre}.md')
+        bloqueado |= bool(res['bloqueos'])
+    return 2 if bloqueado else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

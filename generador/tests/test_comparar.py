@@ -368,3 +368,86 @@ def test_sin_salida_con_dos_carpetas_las_une(tmp_path, monkeypatch):
     monkeypatch.setattr(comparar, 'COMPARACIONES', tmp_path)
     assert comparar.salida_por_defecto([BANCO / 'calibracion-t09-t11', BANCO / 'calibracion-t09-t11-b']) == \
         tmp_path / 'calibracion-t09-t11+calibracion-t09-t11-b'
+
+
+# --- provenance.json (harness v5.2) --------------------------------------------------------------------
+
+SMOKE = Path(__file__).parent / 'datos' / 'rootshift-smoke' / 'smoke-haiku-registro-1'
+
+
+def _smoke(tmp_path, nombre='smoke', **provenance):
+    d = tmp_path / nombre
+    shutil.copytree(SMOKE, d)
+    prov = json.loads((d / 'provenance.json').read_text(encoding='utf-8'))
+    (d / 'provenance.json').write_text(json.dumps({**prov, **provenance}), encoding='utf-8')
+    return d
+
+
+def _fila(tmp_path, nombre='smoke'):
+    return comparar.leer_corridas(tmp_path).set_index('corrida').loc[nombre]
+
+
+def test_smoke_real_queda_afuera_por_el_harness():
+    fila = comparar.leer_corridas(SMOKE.parent).set_index('corrida').loc['smoke-haiku-registro-1']
+    assert fila.brazo == 'B' and fila.tarea == '03-us-registro'
+    assert fila.estado == 'fuera por el harness'
+    assert 'excluded_from_comparisons' in fila.motivo and 'Smoke test' in fila.motivo
+    # La base del v5.2 es un objeto: se compara por su commit.
+    assert fila.base == '7715221b1fec07ade068c8b3f099a2e6ac3789b3'
+
+
+def test_smoke_afuera_no_frena_la_comparacion():
+    res = comparar.comparar(comparar.leer_corridas(SMOKE.parent), 'A', 'B')
+    assert not any('smoke-haiku-registro-1' in b for b in res['bloqueos'])
+    assert "el brazo 'B' no tiene corridas que entren" in res['bloqueos']
+
+
+def test_corrio_y_no_excluida_entra(tmp_path):
+    _smoke(tmp_path, excluded_from_comparisons=False)
+    fila = _fila(tmp_path)
+    assert fila.estado == 'entra' and fila.exito == 1 and fila.prov_status == 'corrió'
+
+
+def test_corrio_y_fallo_las_evals_entra_con_exito_0(tmp_path):
+    d = _smoke(tmp_path, excluded_from_comparisons=False)
+    _editar_jsonl(d / 'post-eval' / 'index.jsonl', lambda e: {**e, 'verdict': 'fail', 'passed': 7, 'failed': 3})
+    fila = _fila(tmp_path)
+    assert fila.estado == 'entra' and fila.exito == 0 and fila.escenarios_pasados == 7
+
+
+@pytest.mark.parametrize('status, estado', [('no-corrió', 'no corrió'), ('cortada por cuota', 'cortada por cuota'),
+                                            ('reintento', 'reintento'), ('otra cosa', 'fuera por el harness')])
+def test_status_distinto_de_corrio_queda_afuera(tmp_path, status, estado):
+    _smoke(tmp_path, status=status, excluded_from_comparisons=False, reason='la cuota semanal',
+           retry_of='smoke-haiku-registro-0')
+    fila = _fila(tmp_path)
+    assert fila.estado == estado
+    assert f"status '{status}'" in fila.motivo and 'la cuota semanal' in fila.motivo
+    assert 'retry_of: smoke-haiku-registro-0' in fila.motivo
+
+
+def test_no_corrio_sin_ledger_se_lista_con_su_story(tmp_path):
+    d = _smoke(tmp_path, status='no-corrió', excluded_from_comparisons=False)
+    shutil.rmtree(d / 'ledger')
+    fila = _fila(tmp_path)
+    assert fila.estado == 'no corrió' and fila.tarea == '03-us-registro' and fila.brazo == 'B'
+
+
+def test_corrio_sin_outcome_frena(tmp_path):
+    d = _smoke(tmp_path, excluded_from_comparisons=False)
+    (d / 'ledger' / 'outcomes.jsonl').write_text('')
+    fila = _fila(tmp_path)
+    assert fila.estado == 'error' and 'no hay outcome' in fila.motivo
+    assert fila.estado in comparar.BLOQUEAN
+
+
+def test_brazo_distinto_entre_run_start_y_provenance_frena(tmp_path):
+    _smoke(tmp_path, excluded_from_comparisons=False, arm='Ap')
+    fila = _fila(tmp_path)
+    assert fila.estado == 'error' and "'B' en run-start.json y 'Ap' en provenance.json" in fila.motivo
+
+
+def test_excluir_a_mano_gana_sobre_el_provenance(tmp_path):
+    _smoke(tmp_path)
+    fila = comparar.leer_corridas(tmp_path, excluir={'smoke': 'la saco yo'}).set_index('corrida').loc['smoke']
+    assert fila.estado == 'excluida' and fila.motivo == 'la saco yo'

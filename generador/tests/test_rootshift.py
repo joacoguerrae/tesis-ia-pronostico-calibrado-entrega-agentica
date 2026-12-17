@@ -137,3 +137,56 @@ def test_cargar_no_avisa_si_todo_coincide():
     with warnings.catch_warnings():
         warnings.simplefilter('error')
         rootshift.cargar(DATOS, EVAL_A_STORY)
+
+
+# --- Formato del experimento (harness v5.2) -----------------------------------------------------------
+# El smoke real del 2026-12-17: Haiku, registro, con el ledger en ledger/ y la eval independiente en
+# post-eval/. El stream quedó recortado al resultado final, que es lo único que se lee de él.
+
+SMOKE = Path(__file__).parent / 'datos' / 'rootshift-smoke' / 'smoke-haiku-registro-1'
+
+
+def test_smoke_v52_con_los_valores_del_ledger():
+    f = rootshift.corrida(SMOKE)
+    assert f['disposicion'] == 'experimento'
+    assert f['version'] == 'claude-haiku-5-5/medium/239201ec' and f['tarea'] == '03-us-registro'
+    assert f['modelo_ok'] and f['modelos_vistos'] == 'claude-haiku-5-5'
+    assert f['exito'] == 1 and f['eval_independiente'] and f['eval_rama'] == 'main'
+    assert (f['escenarios_pasados'], f['escenarios']) == (10, 10)
+    assert f['costo_usd'] == pytest.approx(0.268102, abs=1e-6)
+    assert f['tokens_entrada'] == 6_050_588 and f['tokens_salida'] == 127_986
+    assert f['pasos'] == 119 and f['duracion_s'] == pytest.approx(531.3, abs=0.05)
+
+
+def test_smoke_los_tokens_salen_de_la_sesion_y_no_del_provenance():
+    # El campo tokens de provenance.json cuenta solo al orquestador: no puede ser lo que se mide.
+    prov = json.loads((SMOKE / 'provenance.json').read_text(encoding='utf-8'))
+    f = rootshift.corrida(SMOKE)
+    assert prov['tokens'] != f['tokens_entrada'] + f['tokens_salida']
+    costo = json.loads((SMOKE / 'cost.json').read_text(encoding='utf-8'))['modelUsage']['claude-haiku-5-5']
+    assert f['tokens_entrada'] == (costo['inputTokens'] + costo['cacheReadInputTokens']
+                                   + costo['cacheCreationInputTokens'])
+
+
+def test_la_disposicion_del_experimento_gana_sobre_la_del_piloto(tmp_path):
+    # Si quedara un ledger viejo en la raíz, se lee el de ledger/.
+    d = tmp_path / 'smoke'
+    shutil.copytree(SMOKE, d)
+    shutil.copytree(DATOS / 'registro-r1', tmp_path / 'viejo')
+    for f in ['telemetry.jsonl', 'outcomes.jsonl']:
+        shutil.copyfile(tmp_path / 'viejo' / f, d / f)
+    assert rootshift.corrida(d)['version'].startswith('claude-haiku-5-5/')
+
+
+def test_sin_stream_el_costo_sale_de_cost_json(tmp_path):
+    d = tmp_path / 'smoke'
+    shutil.copytree(SMOKE, d)
+    (d / 'claude-session.stream.jsonl').unlink()
+    assert rootshift.corrida(d)['costo_usd'] == pytest.approx(0.268102, abs=1e-6)
+
+
+def test_cargar_lee_las_dos_disposiciones(tmp_path):
+    shutil.copytree(SMOKE, tmp_path / 'smoke')
+    shutil.copytree(DATOS / 'registro-r1', tmp_path / 'registro-r1')
+    df = rootshift.cargar(tmp_path)
+    assert sorted(df.disposicion) == ['experimento', 'piloto']

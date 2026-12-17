@@ -6,8 +6,15 @@ Rootshift:
 
 - `telemetry.jsonl` y `outcomes.jsonl`: el ledger de esa corrida;
 - `eval-reports/index.jsonl`: una línea por cada vez que se corrió la eval (lo escribe run-eval.mjs);
-- `eval-post-run-independiente/index.jsonl` (opcional): la eval corrida aparte sobre el `main` final;
+- la eval independiente (opcional): la eval corrida aparte sobre el `main` final;
 - `claude-session.stream.jsonl` (opcional): la salida de `claude -p`, de donde sale el costo.
+
+Hay dos disposiciones de carpeta, y cada archivo se busca en las dos (gana la del experimento):
+- la del piloto: el ledger en la raíz y la eval independiente en `eval-post-run-independiente/`;
+- la del experimento (harness v5.2): el ledger en `ledger/` y la eval independiente en `post-eval/`.
+Además, el harness v5.2 deja `run-start.json` (con el brazo), `provenance.json` (si la corrida cuenta),
+`cost.json` y `checks.json`. Del `provenance.json` no se usa el campo `tokens`: cuenta solo al
+orquestador, sin los subagentes.
 
 Cómo se arma cada columna:
 
@@ -24,7 +31,8 @@ Cómo se arma cada columna:
   subagentes. Las filas con `scope: agent` son el detalle por subagente y no se suman, porque se
   contarían dos veces. Los tokens de entrada incluyen los leídos y escritos en caché, como en DeepSWE.
 - costo_usd: el `total_cost_usd` del último resultado de Claude Code, que es acumulado. Rootshift no
-  guarda costo; sin el stream queda vacío.
+  guarda costo; sin el stream se usa el `total_cost_usd` de `cost.json`, y sin ninguno de los dos queda
+  vacío.
 - duracion_s: del `started` al `ts` del outcome, es decir, el reloj del loop. No usa `active_ms`, que
   descuenta las esperas a los revisores, porque esas esperas también son parte de lo que tarda entregar.
 
@@ -53,13 +61,35 @@ def _jsonl(ruta):
     return [json.loads(l) for l in ruta.read_text(encoding='utf-8').splitlines() if l.strip()]
 
 
+# Dónde puede estar cada archivo, en orden: primero la disposición del experimento, después la del piloto.
+UBICACIONES = {
+    'telemetria': ['ledger/telemetry.jsonl', 'telemetry.jsonl'],
+    'outcomes': ['ledger/outcomes.jsonl', 'outcomes.jsonl'],
+    'independiente': ['post-eval/index.jsonl', 'eval-post-run-independiente/index.jsonl'],
+}
+
+
+def ubicar(carpeta, archivo):
+    """La ruta del archivo en la carpeta de la corrida, en la primera ubicación donde exista.
+
+    Si no está en ninguna, devuelve la primera, que no existe: `_jsonl` la lee como vacía.
+    """
+    opciones = [Path(carpeta) / o for o in UBICACIONES[archivo]]
+    return next((o for o in opciones if o.exists()), opciones[0])
+
+
 def _segundos(desde, hasta):
     return (pd.Timestamp(hasta) - pd.Timestamp(desde)).total_seconds()
 
 
 def _costo(carpeta):
     resultados = [e for e in _jsonl(carpeta / 'claude-session.stream.jsonl') if e.get('type') == 'result']
-    return float(resultados[-1]['total_cost_usd']) if resultados else float('nan')
+    if resultados:
+        return float(resultados[-1]['total_cost_usd'])
+    costo = carpeta / 'cost.json'
+    if costo.exists():
+        return float(json.loads(costo.read_text(encoding='utf-8'))['total_cost_usd'])
+    return float('nan')
 
 
 def _es_modelo(visto, declarado):
@@ -102,8 +132,8 @@ def _tarea(outcome, evals, eval_a_story):
 def corrida(carpeta, eval_a_story=None):
     """Una fila por carpeta de corrida, con las columnas del formato y las de control."""
     carpeta = Path(carpeta)
-    telemetria = _jsonl(carpeta / 'telemetry.jsonl')
-    outcomes = [o for o in _jsonl(carpeta / 'outcomes.jsonl') if o.get('loop') == 'capability-delivery-loop']
+    telemetria = _jsonl(ubicar(carpeta, 'telemetria'))
+    outcomes = [o for o in _jsonl(ubicar(carpeta, 'outcomes')) if o.get('loop') == 'capability-delivery-loop']
     if len(outcomes) != 1:
         raise ValueError(f'{carpeta.name}: se esperaba un outcome del delivery loop y hay {len(outcomes)}')
     outcome = outcomes[0]
@@ -114,7 +144,7 @@ def corrida(carpeta, eval_a_story=None):
     sesion = sesion[0]
     agentes = [e for e in telemetria if e['kind'] == 'effort' and e.get('scope') == 'agent']
     evals = _jsonl(carpeta / 'eval-reports' / 'index.jsonl')
-    independiente = _jsonl(carpeta / 'eval-post-run-independiente' / 'index.jsonl')
+    independiente = _jsonl(ubicar(carpeta, 'independiente'))
     ultima = (independiente or evals or [{}])[-1]
     tarea, tarea_por_eval = _tarea(outcome, evals, eval_a_story or {})
 
@@ -141,6 +171,7 @@ def corrida(carpeta, eval_a_story=None):
         eval_commit=ultima.get('app_commit'),
         eval_rama=ultima.get('app_branch'),
         eval_independiente=bool(independiente),
+        disposicion='experimento' if (carpeta / 'ledger').is_dir() else 'piloto',
         rebotes=outcome.get('bounces'),
         rondas_de_revision=max((a.get('review_round') or 0 for a in agentes), default=0),
         subagentes=len(agentes),
@@ -157,7 +188,7 @@ def corrida(carpeta, eval_a_story=None):
 def cargar(carpeta, eval_a_story=None):
     """Todas las corridas de una carpeta (una subcarpeta por corrida) en el formato común."""
     filas = [corrida(d, eval_a_story) for d in sorted(Path(carpeta).iterdir())
-             if (d / 'outcomes.jsonl').exists()]
+             if d.is_dir() and ubicar(d, 'outcomes').exists()]
     df = pd.DataFrame(filas).sort_values('inicio')
     df.insert(2, 'repeticion', df.groupby(['version', 'tarea']).cumcount() + 1)
     df = df.reset_index(drop=True)

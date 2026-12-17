@@ -27,6 +27,11 @@ Qué pasa con cada corrida (regla fijada antes de ver datos):
   eval entra con éxito 0 y sus métricas: fallar es un resultado, no un motivo para sacarla.
 - no corrió: no hay outcome del delivery loop en Rootshift, o no hay evaluación en el banco (se cayó
   antes de terminar). Queda afuera y se lista.
+- fuera por el harness (Rootshift v5.2): el `provenance.json` dice que la corrida no cuenta, porque su
+  `status` no es "corrió" (no-corrió, cortada por cuota, reintento) o porque trae
+  `excluded_from_comparisons: true`. Queda afuera y se lista con el motivo. Una rep que corrió y falló las
+  evals tiene status "corrió": entra con éxito 0. Si el provenance dice "corrió" pero no hay outcome, o
+  su brazo no coincide con el de `run-start.json`, es un error y frena.
 - excluida: la sacó a mano quien analiza, con `--excluir corrida=motivo`. El motivo queda en el informe.
 - error, sin brazo o modelo distinto: la corrida existe pero no se puede usar tal cual. Frenan el
   informe hasta que se arregle el dato o se excluya la corrida con su motivo; nunca se descartan solas.
@@ -69,28 +74,76 @@ NOMBRE_METRICA = {m: generador.NOMBRES[m][0] for m in METRICAS}
 def _run_start(carpeta):
     """Lo que anota el harness al arrancar: `run-start.json` y, debajo, el run-start de la telemetría."""
     datos = {}
-    tel = next((e for e in rootshift._jsonl(carpeta / 'telemetry.jsonl') if e.get('kind') == 'run-start'), None)
+    tel = next((e for e in rootshift._jsonl(rootshift.ubicar(carpeta, 'telemetria'))
+                if e.get('kind') == 'run-start'), None)
     if tel:
         datos.update(tel)
     archivo = carpeta / 'run-start.json'
     if archivo.exists():
-        datos.update(json.loads(archivo.read_text()))
+        datos.update(json.loads(archivo.read_text(encoding='utf-8')))
     return datos
 
 
+def _base(valor):
+    """La base como un valor comparable. En el harness v5.2 es un objeto: se identifica por su commit."""
+    if isinstance(valor, dict):
+        return valor.get('app_commit') or valor.get('app_branch') or json.dumps(valor, sort_keys=True)
+    return valor
+
+
+def _provenance(d):
+    archivo = d / 'provenance.json'
+    return json.loads(archivo.read_text(encoding='utf-8')) if archivo.exists() else None
+
+
+def _fuera_por_provenance(prov):
+    """Si el harness dice que la corrida no cuenta: (estado, motivo). Si cuenta, None."""
+    status = prov.get('status')
+    detalle = '; '.join(f'{k}: {prov[k]}' for k in ('reason', 'quota_cutoff_reason', 'retry_of', 'replaces_rep')
+                        if prov.get(k))
+    if status != 'corrió':
+        estado = {'no-corrió': 'no corrió', 'cortada por cuota': 'cortada por cuota',
+                  'reintento': 'reintento'}.get(status, 'fuera por el harness')
+        return estado, f'provenance: status {status!r}' + (f' ({detalle})' if detalle else '')
+    if prov.get('excluded_from_comparisons') is True:
+        motivo = prov.get('note') or prov.get('reason') or 'sin motivo anotado'
+        return 'fuera por el harness', f'provenance: excluded_from_comparisons ({motivo})'
+    return None
+
+
 def _fila_rootshift(d, campo_brazo, campo_base, eval_a_story):
+    campo = campo_brazo or CAMPO_BRAZO
     inicio = _run_start(d)
-    fila = dict(formato='rootshift', brazo=inicio.get(campo_brazo or CAMPO_BRAZO), base=inicio.get(campo_base),
+    prov = _provenance(d)
+    fila = dict(formato='rootshift', brazo=inicio.get(campo), base=_base(inicio.get(campo_base)),
                 estado='entra', motivo='')
-    outcomes = [o for o in rootshift._jsonl(d / 'outcomes.jsonl') if o.get('loop') == 'capability-delivery-loop']
-    if not outcomes:
-        fila.update(estado='no corrió', motivo='sin outcome del delivery loop')
-        return fila, campo_brazo or CAMPO_BRAZO
-    try:
-        fila.update(rootshift.corrida(d, eval_a_story))
-    except Exception as e:  # el motivo va al informe; la corrida no se descarta en silencio
-        fila.update(estado='error', motivo=f'{type(e).__name__}: {e}')
-    return fila, campo_brazo or CAMPO_BRAZO
+    if prov is not None:
+        fila.update(prov_status=prov.get('status'), prov_excluida=prov.get('excluded_from_comparisons'),
+                    bloque=prov.get('block'), ronda=prov.get('round'), semilla=prov.get('seed'),
+                    retry_of=prov.get('retry_of'), replaces_rep=prov.get('replaces_rep'))
+    fuera = _fuera_por_provenance(prov) if prov is not None else None
+    outcomes = [o for o in rootshift._jsonl(rootshift.ubicar(d, 'outcomes'))
+                if o.get('loop') == 'capability-delivery-loop']
+
+    if fuera is None and not outcomes:
+        if prov is not None:
+            fila.update(estado='error', motivo='el provenance dice que corrió, pero no hay outcome del delivery loop')
+        else:
+            fila.update(estado='no corrió', motivo='sin outcome del delivery loop')
+    elif outcomes:
+        try:
+            fila.update(rootshift.corrida(d, eval_a_story))
+        except Exception as e:  # el motivo va al informe; la corrida no se descarta en silencio
+            if fuera is None:
+                fila.update(estado='error', motivo=f'{type(e).__name__}: {e}')
+    if fuera is None and fila['estado'] == 'entra' and prov is not None and prov.get('arm') is not None \
+            and campo == CAMPO_BRAZO and fila['brazo'] is not None and prov['arm'] != fila['brazo']:
+        fila.update(estado='error', motivo=f"brazo {fila['brazo']!r} en run-start.json y {prov['arm']!r} "
+                                           'en provenance.json')
+    if fuera is not None:
+        fila.update(estado=fuera[0], motivo=fuera[1])
+        fila.setdefault('tarea', inicio.get('story'))
+    return fila, campo
 
 
 def _fila_banco(d, campo_brazo):

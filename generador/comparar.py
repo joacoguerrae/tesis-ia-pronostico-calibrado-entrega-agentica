@@ -1,28 +1,39 @@
-"""Compara dos brazos de un experimento de Rootshift y escribe el informe en markdown y JSON.
+"""Compara dos brazos de un experimento y escribe el informe en markdown y JSON.
 
 Uso:
 
-    python comparar.py <carpeta> --a A --b B [--b A2 ...] [--salida <carpeta>]
+    python comparar.py <carpeta> [<carpeta> ...] --a A --b B [--b A2 ...] [--salida <carpeta>]
                        [--campo-brazo arm] [--campo-base base]
                        [--excluir <corrida>=<motivo> ...] [--eval-a-story <eval>=<story> ...]
 
-`<carpeta>` tiene una subcarpeta por corrida, tal como la entrega el harness. Cada `--b` es una
-comparación contra `--a`: con tres brazos (A, A' y B) se pide `--a A --b A' --b B` y salen dos informes.
+Cada `<carpeta>` tiene una subcarpeta por corrida. Lee dos formatos, y los reconoce corrida por corrida:
+- Rootshift: lo que entrega el harness del ORT Bot (ledger, reportes de la eval, stream de Claude Code),
+  leído con `rootshift.py`.
+- Banco Pulso: lo que deja `banco/herramientas/corredor.py` (una carpeta con `corrida.json`), leído con
+  `claude_code.py`.
+Cada `--b` es una comparación contra `--a`: con tres brazos (A, A' y B) se pide `--a A --b A' --b B` y
+salen dos informes. Si los brazos corrieron en tandas aparte (como la calibración de T09 a T11), se pasan
+las dos carpetas, y el control de orden intercalado lo va a marcar.
 
 Se compara por brazo, no por versión: A y A' son la misma versión (el control A/A) y hay que poder
-separarlas. El brazo es la etiqueta que anota el harness en `run-start.json` (o, si no está, en el evento
-run-start de la telemetría), en el campo `--campo-brazo`. La versión de cada brazo se muestra al lado.
+separarlas. En Rootshift, el brazo es la etiqueta que anota el harness en `run-start.json` (o, si no está,
+en el evento run-start de la telemetría), en el campo `--campo-brazo` (por defecto `arm`). En el banco es
+el campo `version` de `corrida.json` (A o B), salvo que se pida otro. La configuración de cada brazo
+(modelo, esfuerzo y commit del método, o plantilla en el banco) se muestra al lado.
 
 Qué pasa con cada corrida (regla fijada antes de ver datos):
 - entra: se leyó bien, es de uno de los dos brazos y usó el modelo declarado. Una corrida que falla la
   eval entra con éxito 0 y sus métricas: fallar es un resultado, no un motivo para sacarla.
-- no corrió: no hay outcome del delivery loop (se cayó antes de empezar). Queda afuera y se lista.
+- no corrió: no hay outcome del delivery loop en Rootshift, o no hay evaluación en el banco (se cayó
+  antes de terminar). Queda afuera y se lista.
 - excluida: la sacó a mano quien analiza, con `--excluir corrida=motivo`. El motivo queda en el informe.
 - error, sin brazo o modelo distinto: la corrida existe pero no se puede usar tal cual. Frenan el
   informe hasta que se arregle el dato o se excluya la corrida con su motivo; nunca se descartan solas.
 
 Los controles (mismo entorno, mismo pin y misma base por story, stories y reps parejas, orden
-intercalado, costo presente) no frenan: salen en el informe como ok, NO o sin dato.
+intercalado, costo presente y, en el banco, mismo experimento y ninguna corrida que tocó el banco) no
+frenan: salen en el informe como ok, NO o sin dato. Pin y base no aplican al banco, donde cada tarea fija
+la app de partida y los tests.
 
 La comparación es la de `generador.comparar` y `generador.veredicto`, sin cambios.
 """
@@ -38,11 +49,13 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+import claude_code
 import generador
 import rootshift
 from formato import COLUMNAS, METRICAS
 
 CAMPO_BRAZO = 'arm'
+CAMPO_BRAZO_BANCO = 'version'
 CAMPO_BASE = 'base'
 BLOQUEAN = ('error', 'sin brazo', 'modelo distinto')
 NOMBRE_METRICA = {m: generador.NOMBRES[m][0] for m in METRICAS}
@@ -62,36 +75,76 @@ def _run_start(carpeta):
     return datos
 
 
-def leer_corridas(carpeta, campo_brazo=CAMPO_BRAZO, campo_base=CAMPO_BASE, excluir=None, eval_a_story=None):
-    """Una fila por subcarpeta, con su brazo, su estado y, si se pudo leer, sus métricas."""
+def _fila_rootshift(d, campo_brazo, campo_base, eval_a_story):
+    inicio = _run_start(d)
+    fila = dict(formato='rootshift', brazo=inicio.get(campo_brazo or CAMPO_BRAZO), base=inicio.get(campo_base),
+                estado='entra', motivo='')
+    outcomes = [o for o in rootshift._jsonl(d / 'outcomes.jsonl') if o.get('loop') == 'capability-delivery-loop']
+    if not outcomes:
+        fila.update(estado='no corrió', motivo='sin outcome del delivery loop')
+        return fila, campo_brazo or CAMPO_BRAZO
+    try:
+        fila.update(rootshift.corrida(d, eval_a_story))
+    except Exception as e:  # el motivo va al informe; la corrida no se descarta en silencio
+        fila.update(estado='error', motivo=f'{type(e).__name__}: {e}')
+    return fila, campo_brazo or CAMPO_BRAZO
+
+
+def _fila_banco(d, campo_brazo):
+    campo = campo_brazo or CAMPO_BRAZO_BANCO
+    fila = dict(formato='banco', brazo=None, base=None, estado='entra', motivo='')
+    try:
+        meta = json.loads((d / 'corrida.json').read_text(encoding='utf-8'))
+        fila['brazo'] = meta.get(campo)
+        if not (d / 'evaluacion.json').exists():
+            fila.update(estado='no corrió', motivo='sin evaluacion.json', tarea=meta.get('tarea'))
+            return fila, campo
+        datos, _, _ = claude_code.corrida(d)
+    except Exception as e:
+        fila.update(estado='error', motivo=f'{type(e).__name__}: {e}')
+        return fila, campo
+    # En el banco, `version` es la etiqueta (A o B); la configuración es lo que se compara.
+    datos.pop('version')
+    fila.update(datos, version=datos['configuracion'], run_id=datos['corrida'], corrida=d.name)
+    return fila, campo
+
+
+def leer_corridas(carpetas, campo_brazo=None, campo_base=CAMPO_BASE, excluir=None, eval_a_story=None):
+    """Una fila por subcarpeta de corrida, con su formato, su brazo, su estado y, si se pudo leer, sus métricas.
+
+    `campo_brazo` en None usa el de cada formato: `arm` en Rootshift y `version` en el banco.
+    """
+    carpetas = [Path(c) for c in ([carpetas] if isinstance(carpetas, (str, Path)) else carpetas)]
     excluir = excluir or {}
     filas = []
-    for d in sorted(p for p in Path(carpeta).iterdir() if p.is_dir()):
-        inicio = _run_start(d)
-        fila = dict(corrida=d.name, brazo=inicio.get(campo_brazo), base=inicio.get(campo_base),
-                    estado='entra', motivo='')
-        outcomes = [o for o in rootshift._jsonl(d / 'outcomes.jsonl')
-                    if o.get('loop') == 'capability-delivery-loop']
-        if not outcomes:
-            fila.update(estado='no corrió', motivo='sin outcome del delivery loop')
-        else:
-            try:
-                fila.update(rootshift.corrida(d, eval_a_story))
-            except Exception as e:  # el motivo va al informe; la corrida no se descarta en silencio
-                fila.update(estado='error', motivo=f'{type(e).__name__}: {e}')
-        if d.name in excluir:
-            fila.update(estado='excluida', motivo=excluir[d.name])
-        elif fila['estado'] == 'entra' and fila['brazo'] is None:
-            fila.update(estado='sin brazo', motivo=f'el run-start no trae el campo {campo_brazo!r}')
-        elif fila['estado'] == 'entra' and not fila.get('modelo_ok', True):
-            fila.update(estado='modelo distinto',
-                        motivo=f"vistos {fila['modelos_vistos'] or 'ninguno'}; "
-                               f"{fila['subagentes_otro_modelo_detalle'] or 'la sesión'}")
-        filas.append(fila)
+    for carpeta in carpetas:
+        for d in sorted(p for p in carpeta.iterdir() if p.is_dir()):
+            if (d / 'corrida.json').exists():
+                fila, campo = _fila_banco(d, campo_brazo)
+            else:
+                fila, campo = _fila_rootshift(d, campo_brazo, campo_base, eval_a_story)
+            fila.update(corrida=d.name, carpeta=carpeta.name)
+            if fila['estado'] == 'entra' and fila['brazo'] is None:
+                fila.update(estado='sin brazo', motivo=f'la corrida no trae el campo {campo!r}')
+            elif fila['estado'] == 'entra' and not fila.get('modelo_ok', True):
+                detalle = fila.get('subagentes_otro_modelo_detalle') or \
+                    f"declarado {fila.get('modelo_declarado') or '?'}"
+                fila.update(estado='modelo distinto',
+                            motivo=f"vistos {fila.get('modelos_vistos') or 'ninguno'}; {detalle}")
+            filas.append(fila)
     if not filas:
-        raise ValueError(f'{carpeta}: no hay subcarpetas de corridas')
+        raise ValueError(f"{', '.join(map(str, carpetas))}: no hay subcarpetas de corridas")
     df = pd.DataFrame(filas)
-    for c in ['tarea', 'inicio', 'version'] + list(METRICAS):
+    # Con varias carpetas, el mismo nombre puede repetirse: se le antepone la carpeta.
+    repetidos = df.corrida.duplicated(keep=False)
+    df.loc[repetidos, 'corrida'] = df.carpeta[repetidos] + '/' + df.corrida[repetidos]
+    for nombre, motivo in excluir.items():
+        cual = (df.corrida == nombre) | ((df.carpeta + '/' + df.corrida.str.split('/').str[-1]) == nombre)
+        if not cual.any():
+            raise ValueError(f'--excluir {nombre}: no hay ninguna corrida con ese nombre')
+        df.loc[cual, ['estado', 'motivo']] = ['excluida', motivo]
+    for c in ['tarea', 'inicio', 'version', 'run_id', 'eval_pin', 'rootshift', 'claude_code', 'experimento',
+              'toco_banco'] + list(METRICAS):
         if c not in df:
             df[c] = np.nan
     return df
@@ -121,17 +174,28 @@ def controles(usadas, a, b, campo_base=CAMPO_BASE):
     varias = [f"{br}: {', '.join(v)}" for br, v in versiones.items() if len(v) > 1]
     res.append(_control('una sola versión por brazo', not varias, '; '.join(varias)))
 
+    if x.formato.nunique() > 1:
+        res.append(_control('un solo formato de corridas', False,
+                            'se mezclan corridas de Rootshift y del banco'))
+    banco = (x.formato == 'banco').all()
+
     detalle = []
     for col, nombre in [('rootshift', 'Rootshift'), ('claude_code', 'Claude Code')]:
         valores = x.groupby('brazo')[col].unique()
         if x[col].nunique(dropna=False) > 1:
             detalle.append(f"{nombre}: " + '; '.join(f"{br} {', '.join(map(str, v))}" for br, v in valores.items()))
-    res.append(_control('mismo Rootshift y mismo Claude Code en los dos brazos', not detalle, '; '.join(detalle)))
+    res.append(_control('mismo entorno en los dos brazos (Rootshift y Claude Code)', not detalle,
+                        '; '.join(detalle)))
 
-    res.append(_uno_por_story(x, 'eval_pin', 'mismo pin de evals por story',
-                              'los reportes de la eval no traen el pin'))
-    res.append(_uno_por_story(x, 'base', 'misma base por story',
-                              f'el run-start no trae el campo {campo_base!r}'))
+    if banco:
+        no_aplica = 'no aplica al banco: cada tarea fija la app de partida y los tests'
+        res.append(_control('mismo pin de evals por story', None, no_aplica))
+        res.append(_control('misma base por story', None, no_aplica))
+    else:
+        res.append(_uno_por_story(x, 'eval_pin', 'mismo pin de evals por story',
+                                  'los reportes de la eval no traen el pin'))
+        res.append(_uno_por_story(x, 'base', 'misma base por story',
+                                  f'el run-start no trae el campo {campo_base!r}'))
 
     reps = x.groupby(['tarea', 'brazo']).size().unstack('brazo').reindex(columns=[a, b])
     solas = reps.index[reps.isna().any(axis=1)].tolist()
@@ -151,6 +215,14 @@ def controles(usadas, a, b, campo_base=CAMPO_BASE):
 
     sin_costo = x.corrida[x.costo_usd.isna()].tolist()
     res.append(_control('todas las corridas tienen costo', not sin_costo, ', '.join(sin_costo)))
+
+    if banco:
+        experimentos = x.groupby('brazo').experimento.unique()
+        res.append(_control('todas las corridas son del mismo experimento', x.experimento.nunique() == 1,
+                            '' if x.experimento.nunique() == 1 else
+                            '; '.join(f"{br}: {', '.join(map(str, v))}" for br, v in experimentos.items())))
+        tocaron = x.corrida[x.toco_banco.map(lambda v: isinstance(v, (bool, np.bool_)) and bool(v))].tolist()
+        res.append(_control('ninguna corrida tocó el banco', not tocaron, ', '.join(tocaron)))
     return res
 
 
@@ -187,7 +259,8 @@ def comparar(corridas, a, b, campo_base=CAMPO_BASE, carpeta=None):
             bloqueos.append(f'el brazo {br!r} no tiene corridas que entren')
 
     res = dict(
-        a=a, b=b, carpeta=str(carpeta) if carpeta else None,
+        a=a, b=b, carpeta=(', '.join(map(str, carpeta)) if isinstance(carpeta, (list, tuple)) else str(carpeta))
+        if carpeta else None, formato=sorted(corridas.formato.dropna().unique()),
         fecha=datetime.now(timezone.utc).isoformat(timespec='seconds'),
         generador_commit=_commit(),
         parametros=dict(alfa=generador.ALFA, margen_eficiencia_pct=10, margen_exito_puntos=5,
@@ -202,7 +275,8 @@ def comparar(corridas, a, b, campo_base=CAMPO_BASE, carpeta=None):
         usadas['repeticion'] = usadas.groupby(['brazo', 'tarea']).cumcount() + 1
         res['controles'] = controles(usadas, a, b, campo_base)
         res['versiones'] = {br: sorted(usadas.version[usadas.brazo == br].unique()) for br in (a, b)}
-        propias = propias.merge(usadas[['corrida', 'repeticion']], on='corrida', how='left')
+        propias = propias.drop(columns='repeticion', errors='ignore').merge(
+            usadas[['corrida', 'repeticion']], on='corrida', how='left')
     res['corridas'] = [
         dict(corrida=r.corrida, run_id=getattr(r, 'run_id', None), brazo=r.brazo, tarea=r.tarea,
              repeticion=getattr(r, 'repeticion', None), estado=r.estado, motivo=r.motivo,
@@ -269,6 +343,8 @@ def _num(v, decimales=1, signo=True):
 
 
 def _ok(c):
+    if c['ok'] is None and c['detalle'].startswith('no aplica'):
+        return 'no aplica'
     return {True: 'ok', False: '**NO**', None: 'sin dato'}[c['ok']]
 
 
@@ -296,7 +372,7 @@ def a_markdown(res):
         l += ['## Resultado', '', f"- **Eficiencia ({v['veredicto']}).** {v['texto']}",
               f"- **Éxito ({v['guarda']}).** {v['texto_guarda']}", '', '## Facts', '']
         l += [f"- {f['texto']}" for f in res['facts']] + ['']
-        l += _tabla(['Métrica', 'Estado', 'Cambio', 'IC 95 %', 'q', 'Stories'],
+        l += _tabla(['Métrica', 'Estado', 'Cambio', 'IC 95 %', 'q', 'Tareas'],
                     [[f['nombre'], 'sin variación' if f['sin_variacion'] else f['estado'],
                       '–' if f['sin_variacion'] else f"{_num(f['cambio'])} {f['unidad']}",
                       '–' if f['sin_variacion'] else f"{_num(f['cambio_ic_inf'])} a {_num(f['cambio_ic_sup'])}",
@@ -336,11 +412,11 @@ def _pares(lista):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
-    ap.add_argument('carpeta', type=Path)
+    ap.add_argument('carpeta', type=Path, nargs='+')
     ap.add_argument('--a', required=True, help='brazo de referencia')
     ap.add_argument('--b', required=True, action='append', help='brazo a comparar (se puede repetir)')
     ap.add_argument('--salida', type=Path, help='carpeta de los informes (por defecto, la de las corridas)')
-    ap.add_argument('--campo-brazo', default=CAMPO_BRAZO)
+    ap.add_argument('--campo-brazo', help='por defecto, arm en Rootshift y version en el banco')
     ap.add_argument('--campo-base', default=CAMPO_BASE)
     ap.add_argument('--excluir', action='append', metavar='CORRIDA=MOTIVO')
     ap.add_argument('--eval-a-story', action='append', metavar='EVAL=STORY')
@@ -348,7 +424,7 @@ def main(argv=None):
 
     corridas = leer_corridas(args.carpeta, args.campo_brazo, args.campo_base,
                              _pares(args.excluir), _pares(args.eval_a_story))
-    salida = args.salida or args.carpeta
+    salida = args.salida or args.carpeta[0]
     salida.mkdir(parents=True, exist_ok=True)
     bloqueado = False
     for b in args.b:

@@ -115,7 +115,7 @@ def test_el_cambio_esta_en_porcentaje_y_en_puntos(ab):
 def test_el_campo_del_brazo_es_configurable(tmp_path):
     _experimento(tmp_path, {'A': [1, 2], 'B': [2, 3]}, campo='brazo')
     bloqueado = comparar.comparar(_leer(tmp_path), 'A', 'B')
-    assert any("el run-start no trae el campo 'arm'" in b for b in bloqueado['bloqueos'])
+    assert any("la corrida no trae el campo 'arm'" in b for b in bloqueado['bloqueos'])
     res = comparar.comparar(_leer(tmp_path, campo_brazo='brazo'), 'A', 'B')
     assert not res['bloqueos']
 
@@ -238,3 +238,117 @@ def test_main_devuelve_2_si_algo_frena(ab, tmp_path):
     args = [str(ab), '--a', 'A', '--b', 'B', '--salida', str(tmp_path / 'informes')]
     args += sum((['--eval-a-story', f'{k}={v}'] for k, v in EVAL_A_STORY.items()), [])
     assert comparar.main(args) == 2
+
+
+# --- Banco Pulso ---------------------------------------------------------------------------------------
+# Corridas reales del banco (../banco/corridas), versionadas en el repo. Las que hay que modificar se copian.
+
+BANCO = Path(__file__).parents[2] / 'banco' / 'corridas'
+
+
+@pytest.fixture(scope='module')
+def haiku():
+    """Sonnet 5.5 (A) contra Haiku 5.5 (B): 8 tareas, 5 reps, intercaladas."""
+    return comparar.comparar(comparar.leer_corridas(BANCO / 'a-vs-b-haiku'), 'A', 'B')
+
+
+def _banco(tmp_path, nombres, experimento='a-vs-b-haiku'):
+    for n in nombres:
+        shutil.copytree(BANCO / experimento / n, tmp_path / n)
+    return tmp_path
+
+
+def test_banco_sonnet_contra_haiku(haiku):
+    assert not haiku['bloqueos']
+    assert haiku['formato'] == ['banco']
+    assert haiku['versiones'] == {'A': ['claude-sonnet-5-5/sin esfuerzo/basica'],
+                                  'B': ['claude-haiku-5-5/sin esfuerzo/basica']}
+    assert sum(c['estado'] == 'entra' for c in haiku['corridas']) == 80
+    costo = next(f for f in haiku['facts'] if f['metrica'] == 'costo_usd')
+    assert costo['estado'] == 'diferencia' and costo['cambio'] < 0
+    assert all(f['n_tareas'] == 8 for f in haiku['facts'])
+    assert haiku['veredicto']['veredicto'] == 'trade-off'
+
+
+def test_banco_controles(haiku):
+    assert _control(haiku, 'mismo pin')['ok'] is None
+    assert _control(haiku, 'misma base')['detalle'].startswith('no aplica al banco')
+    for nombre in ['orden intercalado', 'todas las corridas son del mismo experimento',
+                   'ninguna corrida tocó el banco', 'mismo entorno', 'misma cantidad']:
+        assert _control(haiku, nombre)['ok'] is True, nombre
+
+
+def test_banco_tandas_aparte_no_estan_intercaladas():
+    # La calibración de T09 a T11 corrió A y B en dos tandas: el control lo tiene que ver.
+    corridas = comparar.leer_corridas([BANCO / 'calibracion-t09-t11', BANCO / 'calibracion-t09-t11-b'])
+    res = comparar.comparar(corridas, 'A', 'B')
+    assert not res['bloqueos']
+    orden = _control(res, 'orden intercalado')
+    assert orden['ok'] is False and all(t in orden['detalle'] for t in ['T09', 'T10', 'T11'])
+    assert _control(res, 'todas las corridas son del mismo experimento')['ok'] is False
+
+
+def test_banco_modelo_distinto_frena(tmp_path):
+    d = _banco(tmp_path, ['T01-A-01', 'T01-B-01'])
+    _editar_jsonl(d / 'T01-B-01' / 'otel.jsonl',
+                  lambda e: {**e, 'model': 'claude-sonnet-5-5'} if 'model' in e else e)
+    res = comparar.comparar(comparar.leer_corridas(d), 'A', 'B')
+    assert any(b.startswith('T01-B-01: modelo distinto') and 'declarado claude-haiku-5-5' in b
+               for b in res['bloqueos'])
+
+
+def test_banco_sin_telemetria_no_se_da_por_bueno(tmp_path):
+    d = _banco(tmp_path, ['T01-A-01', 'T01-B-01'])
+    (d / 'T01-A-01' / 'otel.jsonl').write_text('')
+    res = comparar.comparar(comparar.leer_corridas(d), 'A', 'B')
+    assert any(b.startswith('T01-A-01: modelo distinto (vistos ninguno') for b in res['bloqueos'])
+
+
+def test_banco_sin_evaluacion_no_corrio(tmp_path):
+    d = _banco(tmp_path, ['T01-A-01', 'T01-A-02', 'T01-B-01', 'T01-B-02'])
+    (d / 'T01-B-02' / 'evaluacion.json').unlink()
+    res = comparar.comparar(comparar.leer_corridas(d), 'A', 'B')
+    assert not res['bloqueos']
+    fila = next(c for c in res['corridas'] if c['corrida'] == 'T01-B-02')
+    assert fila['estado'] == 'no corrió' and fila['brazo'] == 'B'
+    assert _control(res, 'misma cantidad')['ok'] is False
+
+
+def test_mezclar_formatos_se_marca(tmp_path):
+    _banco(tmp_path, ['T01-A-01', 'T01-B-01'])
+    _copia(tmp_path, 'registro-r1', 'registro-A', {'arm': 'A'})
+    _copia(tmp_path, 'registro-r2', 'registro-B', {'arm': 'B'})
+    res = comparar.comparar(_leer(tmp_path), 'A', 'B')
+    assert _control(res, 'un solo formato')['ok'] is False
+    assert res['formato'] == ['banco', 'rootshift']
+
+
+def test_excluir_un_nombre_que_no_existe_falla(tmp_path):
+    d = _banco(tmp_path, ['T01-A-01', 'T01-B-01'])
+    with pytest.raises(ValueError, match='T99'):
+        comparar.leer_corridas(d, excluir={'T99-A-01': 'no existe'})
+
+
+def test_nombres_repetidos_entre_carpetas_llevan_la_carpeta(tmp_path):
+    for carpeta in ['uno', 'dos']:
+        _banco(tmp_path / carpeta, ['T01-A-01'])
+    corridas = comparar.leer_corridas([tmp_path / 'uno', tmp_path / 'dos'],
+                                      excluir={'dos/T01-A-01': 'repetida'})
+    assert sorted(corridas.corrida) == ['dos/T01-A-01', 'uno/T01-A-01']
+    assert corridas.set_index('corrida').loc['dos/T01-A-01', 'estado'] == 'excluida'
+
+
+def test_main_con_dos_carpetas_del_banco(tmp_path):
+    args = [str(BANCO / 'calibracion-t09-t11'), str(BANCO / 'calibracion-t09-t11-b'),
+            '--a', 'A', '--b', 'B', '--salida', str(tmp_path)]
+    assert comparar.main(args) == 0
+    md = (tmp_path / 'informe_A_vs_B.md').read_text(encoding='utf-8')
+    assert 'claude-haiku-5-5/sin esfuerzo/basica' in md and '**NO**' in md
+
+
+def test_banco_corrida_que_toco_el_banco(tmp_path):
+    d = _banco(tmp_path, ['T01-A-01', 'T01-A-02', 'T01-B-01', 'T01-B-02'])
+    meta = json.loads((d / 'T01-B-01' / 'corrida.json').read_text(encoding='utf-8'))
+    (d / 'T01-B-01' / 'corrida.json').write_text(json.dumps({**meta, 'toco_banco': True}), encoding='utf-8')
+    c = _control(comparar.comparar(comparar.leer_corridas(d), 'A', 'B'), 'ninguna corrida tocó el banco')
+    assert c['ok'] is False and c['detalle'] == 'T01-B-01'

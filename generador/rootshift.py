@@ -50,7 +50,7 @@ STORY = re.compile(r'^\d+-us-')
 def _jsonl(ruta):
     if not ruta.exists():
         return []
-    return [json.loads(l) for l in ruta.read_text().splitlines() if l.strip()]
+    return [json.loads(l) for l in ruta.read_text(encoding='utf-8').splitlines() if l.strip()]
 
 
 def _segundos(desde, hasta):

@@ -22,7 +22,7 @@ La validación usa los datos públicos de DeepSWE. Las corridas del banco propio
 | `piloto.py` | Resume el piloto del banco: controles, dificultad, costo, ruido y presupuesto de cada diseño. |
 | `rootshift.py` | Pasa las corridas de Rootshift (una story entregada por corrida: ledger, reportes de la eval y stream de Claude Code) al formato común. |
 | `piloto_rootshift.py` | Resume un piloto de Rootshift: controles, ruido entre repeticiones y presupuesto de cada diseño. |
-| `comparar.py` | Compara dos brazos de un experimento de Rootshift (por ejemplo A contra A', el control A/A, y A contra B) y escribe el informe en markdown y JSON, con los controles del diseño. |
+| `comparar.py` | Compara dos brazos de un experimento (por ejemplo A contra A', el control A/A, y A contra B) y escribe el informe en markdown y JSON, con los controles del diseño. Lee corridas de Rootshift y del banco. |
 | `tests/` | Propiedades que el generador cumple por construcción. |
 
 ## Cómo correrlo
@@ -45,13 +45,15 @@ python potencia_exito.py
 PYTHONUTF8=1 python aa_banco.py   # unos 2 minutos
 ```
 
-Para comparar los brazos de un experimento de Rootshift, con una subcarpeta por corrida y el brazo anotado en `run-start.json`:
+Para comparar los brazos de un experimento, con una subcarpeta por corrida:
 
 ```
 python comparar.py <carpeta> --a A --b "A'" --b B --salida <informes>
+python comparar.py ../banco/corridas/a-vs-b-haiku --a A --b B
+python comparar.py ../banco/corridas/calibracion-t09-t11 ../banco/corridas/calibracion-t09-t11-b --a A --b B
 ```
 
-Cada `--b` es un informe contra `--a`. El campo del brazo se cambia con `--campo-brazo` (por defecto `arm`) y el de la base con `--campo-base` (por defecto `base`). Una corrida que no corrió queda afuera y se lista; una con error, sin brazo o con un subagente en otro modelo frena el informe (el comando devuelve 2) hasta que se arregle o se excluya con `--excluir corrida=motivo`, y el motivo queda escrito. Los controles de entorno, pin, base, reps, orden intercalado y costo salen en el informe como ok, NO o sin dato, y no frenan.
+Lee las corridas de Rootshift (con el brazo anotado en `run-start.json`) y las del banco (con el brazo en el campo `version` de `corrida.json`), y reconoce el formato de cada una. Se pueden pasar varias carpetas, por ejemplo cuando los brazos corrieron en tandas aparte. Cada `--b` es un informe contra `--a`. El campo del brazo se cambia con `--campo-brazo` y el de la base con `--campo-base` (por defecto `base`). Una corrida que no corrió queda afuera y se lista; una con error, sin brazo o con un subagente en otro modelo frena el informe (el comando devuelve 2) hasta que se arregle o se excluya con `--excluir corrida=motivo`, y el motivo queda escrito. Los controles de entorno, pin, base, reps, orden intercalado y costo (y, en el banco, mismo experimento y ninguna corrida que tocó el banco) salen en el informe como ok, NO, sin dato o no aplica, y no frenan.
 
 Todos usan una semilla fija. Los resúmenes quedan en `resultados/`. Las tablas por informe (`aa.csv`, `plantados.csv`, `veredictos.csv`, `diferencias.npz`) pesan decenas de MB y no se suben: las regenera `aa_deepswe.py`.
 

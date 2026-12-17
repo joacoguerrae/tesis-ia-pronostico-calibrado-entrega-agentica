@@ -27,9 +27,17 @@ Cómo se arma cada columna:
   guarda costo; sin el stream queda vacío.
 - duracion_s: del `started` al `ts` del outcome, es decir, el reloj del loop. No usa `active_ms`, que
   descuenta las esperas a los revisores, porque esas esperas también son parte de lo que tarda entregar.
+
+Control del modelo: la versión declara un modelo (`claude_code_model` del `run-start`), pero eso no
+garantiza que los subagentes lo usen. Cada fila `effort` trae `models`, la lista de modelos que usó ese
+agente. Si algún subagente (o la sesión) usó otro modelo, o la fila no trae `models`, la corrida queda
+marcada con `modelo_ok = False` y `cargar` avisa. No se descarta: decidir si entra o no es una decisión
+del análisis, y tiene que quedar a la vista. Un modelo con sufijo de fecha (`claude-haiku-5-5-2026...`)
+cuenta como el mismo modelo.
 """
 import json
 import re
+import warnings
 from pathlib import Path
 
 import pandas as pd
@@ -52,6 +60,32 @@ def _segundos(desde, hasta):
 def _costo(carpeta):
     resultados = [e for e in _jsonl(carpeta / 'claude-session.stream.jsonl') if e.get('type') == 'result']
     return float(resultados[-1]['total_cost_usd']) if resultados else float('nan')
+
+
+def _es_modelo(visto, declarado):
+    return visto == declarado or visto.startswith(declarado + '-')
+
+
+def _control_modelo(declarado, sesion, agentes):
+    """Qué modelos aparecen en las filas effort y si alguno no es el declarado.
+
+    Una fila sin `models` cuenta como desconocida, no como correcta: no hay forma de saber qué usó.
+    """
+    def ajenos(filas):
+        return [f for f in filas if not f.get('models') or
+                any(not _es_modelo(m, declarado) for m in f['models'])]
+
+    vistos = sorted({m for f in [sesion, *agentes] for m in (f.get('models') or [])})
+    agentes_ajenos = ajenos(agentes)
+    sesion_ajena = bool(ajenos([sesion]))
+    return dict(
+        modelos_vistos=','.join(vistos),
+        subagentes_otro_modelo=len(agentes_ajenos),
+        subagentes_otro_modelo_detalle=';'.join(
+            f"{a.get('agent', '?')}={','.join(a.get('models') or ['sin-models'])}" for a in agentes_ajenos),
+        sesion_otro_modelo=sesion_ajena,
+        modelo_ok=not agentes_ajenos and not sesion_ajena,
+    )
 
 
 def _tarea(outcome, evals, eval_a_story):
@@ -114,6 +148,7 @@ def corrida(carpeta, eval_a_story=None):
         tarea_por_eval=tarea_por_eval,
         rootshift=inicio.get('rootshift_version'),
         claude_code=inicio.get('claude_code_version'),
+        **_control_modelo(inicio['claude_code_model'], sesion, agentes),
     )
 
 
@@ -125,4 +160,10 @@ def cargar(carpeta, eval_a_story=None):
     df.insert(2, 'repeticion', df.groupby(['version', 'tarea']).cumcount() + 1)
     df = df.reset_index(drop=True)
     validar(df[COLUMNAS])
+    marcadas = df[~df.modelo_ok]
+    if len(marcadas):
+        detalle = '; '.join(f'{r.corrida} ({r.version}: vistos {r.modelos_vistos or "ninguno"})'
+                            for r in marcadas.itertuples())
+        warnings.warn(f'{len(marcadas)} corrida(s) usaron un modelo distinto del declarado: {detalle}',
+                      stacklevel=2)
     return df

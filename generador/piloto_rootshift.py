@@ -46,6 +46,7 @@ def controles(c):
         'última eval sin pasar todos los escenarios': (c.escenarios_pasados != c.escenarios).sum(),
         'story tomada de la eval (target mal anotado)': c.tarea_por_eval.sum(),
         'sin costo (falta el stream de Claude Code)': c.costo_usd.isna().sum(),
+        'algún subagente o la sesión en otro modelo': (~c.modelo_ok).sum(),
     })
 
 

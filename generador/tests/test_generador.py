@@ -7,8 +7,8 @@ import pandas as pd
 import pytest
 
 from formato import COLUMNAS, validar
-from generador import _valor, comparar
-from rivales import agentrial
+from generador import _valor, comparar, veredicto
+from rivales import agentrial, veredicto_de_medias
 
 
 def corridas(tareas=30, repeticiones=4, efecto_costo=1.0, semilla=0):
@@ -27,10 +27,12 @@ def corridas(tareas=30, repeticiones=4, efecto_costo=1.0, semilla=0):
     return pd.DataFrame(filas)[COLUMNAS]
 
 
-def copia_de_a(df, factor_costo=1.0):
-    """B idéntica a A, salvo el costo multiplicado por `factor_costo`: toda diferencia por tarea es exacta."""
+def copia_de_a(df, factor_costo=1.0, **factores):
+    """B idéntica a A, salvo el costo multiplicado por `factor_costo` y cada métrica de `factores`
+    por su factor: toda diferencia por tarea es exacta."""
     a = df[df.version == 'A']
-    b = a.assign(version='B', costo_usd=a.costo_usd * factor_costo)
+    factores = dict(costo_usd=factor_costo, **factores)
+    b = a.assign(version='B', **{m: a[m] * f for m, f in factores.items()})
     return pd.concat([a, b], ignore_index=True)
 
 
@@ -89,3 +91,70 @@ def test_agentrial_necesita_varias_corridas_por_version():
     assert (agentrial(corridas(repeticiones=2, efecto_costo=3.0), 'A', 'B').estado == 'sin cambio').all()
     con_diez = agentrial(corridas(repeticiones=10, efecto_costo=3.0), 'A', 'B').set_index('metrica')
     assert con_diez.loc['costo_usd', 'estado'] == 'diferencia'
+
+
+def test_veredicto_sin_ningun_cambio_son_equivalentes():
+    assert veredicto(comparar(copia_de_a(corridas()), 'A', 'B'), 'A', 'B')['veredicto'] == 'equivalentes'
+
+
+@pytest.mark.parametrize('factor, esperado', [(0.5, 'b domina'), (1.5, 'a domina')])
+def test_un_solo_cambio_es_una_dominancia(factor, esperado):
+    v = veredicto(comparar(copia_de_a(corridas(), factor_costo=factor), 'A', 'B'), 'A', 'B')
+    assert v['veredicto'] == esperado
+    assert 'el costo' in v['texto'] and '30 tareas' in v['texto']
+
+
+def test_cambios_en_direcciones_opuestas_son_un_trade_off():
+    v = veredicto(comparar(copia_de_a(corridas(), factor_costo=0.5, duracion_s=1.5), 'A', 'B'), 'A', 'B')
+    assert v['veredicto'] == 'trade-off'
+    assert v['mejoran'] == ['costo_usd'] and v['empeoran'] == ['duracion_s']
+    assert 'el costo' in v['texto'] and 'la duración' in v['texto']
+
+
+def test_invertir_las_versiones_invierte_el_veredicto():
+    inverso = {'b domina': 'a domina', 'a domina': 'b domina'}
+    for factores in [dict(factor_costo=0.5), dict(factor_costo=1.5), dict(factor_costo=0.5, pasos=1.5)]:
+        df = copia_de_a(corridas(), **factores)
+        ida = veredicto(comparar(df, 'A', 'B'), 'A', 'B')['veredicto']
+        vuelta = veredicto(comparar(df, 'B', 'A'), 'B', 'A')['veredicto']
+        assert vuelta == inverso.get(ida, ida)
+
+
+@pytest.mark.parametrize('exito, dice', [(1.0, 'todas las corridas'), (0.0, 'ninguna corrida')])
+def test_el_exito_no_entra_en_la_eficiencia_y_se_informa_como_guarda(exito, dice):
+    v = veredicto(comparar(copia_de_a(corridas().assign(exito=exito), factor_costo=0.5), 'A', 'B'), 'A', 'B')
+    assert v['veredicto'] == 'b domina'
+    assert v['guarda'] == 'sin variación' and dice in v['texto_guarda']
+
+
+@pytest.mark.parametrize('cambio, guarda', [(1.0, 'mejora'), (0.0, 'empeora')])
+def test_la_guarda_informa_un_cambio_en_el_exito_sin_tocar_la_eficiencia(cambio, guarda):
+    df = copia_de_a(corridas())
+    df.loc[df.version == 'B', 'exito'] = cambio
+    v = veredicto(comparar(df, 'A', 'B'), 'A', 'B')
+    assert v['veredicto'] == 'equivalentes'
+    assert v['guarda'] == guarda and 'puntos' in v['texto_guarda']
+
+
+def test_la_guarda_es_equivalente_si_el_exito_no_cambia():
+    v = veredicto(comparar(copia_de_a(corridas()), 'A', 'B'), 'A', 'B')
+    assert v['guarda'] == 'equivalente'
+
+
+def test_un_veredicto_falso_necesita_un_fact_de_diferencia():
+    # Sin diferencias no hay dominancia ni trade-off: solo equivalentes o sin conclusión.
+    # Por eso, en una A/A, los veredictos falsos no pueden superar a los informes con algún fact falso.
+    vistos = set()
+    for semilla in range(40):
+        facts = comparar(corridas(tareas=8, semilla=semilla), 'A', 'B')
+        v = veredicto(facts, 'A', 'B')['veredicto']
+        vistos.add(v)
+        if (facts.estado != 'diferencia').all():
+            assert v in ('equivalentes', 'sin conclusión')
+    assert 'sin conclusión' in vistos
+
+
+@pytest.mark.parametrize('factores, esperado', [(dict(factor_costo=0.5), 'b domina'),
+                                                 (dict(factor_costo=0.5, duracion_s=1.5), 'trade-off')])
+def test_el_rival_califica_con_la_misma_regla(factores, esperado):
+    assert veredicto_de_medias(copia_de_a(corridas(), **factores), 'A', 'B')['veredicto'] == esperado

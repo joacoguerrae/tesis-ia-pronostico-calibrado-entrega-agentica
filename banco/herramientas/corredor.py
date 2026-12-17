@@ -26,6 +26,7 @@ import secrets
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -36,13 +37,28 @@ from pathlib import Path
 from evaluar import BANCO, TAREAS, evaluar
 from otel import Receptor
 
-PYTHON_BANCO = BANCO / '.venv' / 'bin' / 'python'
-CLAUDE_BANCO = BANCO / 'node_modules' / '.bin' / 'claude'
+WINDOWS = os.name == 'nt'
+# El Python del venv del banco (en Windows queda en Scripts\python.exe); si no hay venv, el que corre esto.
+PYTHON_BANCO = BANCO / '.venv' / ('Scripts/python.exe' if WINDOWS else 'bin/python')
+if not PYTHON_BANCO.exists():
+    PYTHON_BANCO = Path(sys.executable)
+# En Windows se llama al ejecutable directo: claude.cmd pasaría por cmd.exe, que rompe un prompt de varias líneas.
+CLAUDE_BANCO = (BANCO / 'node_modules' / '@anthropic-ai' / 'claude-code' / 'bin' / 'claude.exe' if WINDOWS
+                else BANCO / 'node_modules' / '.bin' / 'claude')
 GIT = ['git', '-c', 'user.name=banco', '-c', 'user.email=banco@example.com']
 
 
+def borrar(carpeta):
+    """Borra una carpeta. En Windows, git deja sus objetos de solo lectura: se les saca esa marca y se reintenta."""
+    def de_nuevo(funcion, ruta, _):
+        os.chmod(ruta, stat.S_IWRITE)
+        funcion(ruta)
+    shutil.rmtree(carpeta, onerror=de_nuevo)
+
+
 def leer(ruta):
-    return json.loads(Path(ruta).read_text())
+    # utf-8-sig: acepta el BOM que agrega PowerShell 5 al guardar en UTF-8.
+    return json.loads(Path(ruta).read_text(encoding='utf-8-sig'))
 
 
 def armar_plan(experimento):
@@ -108,7 +124,8 @@ def ejecutar(c, cwd, env, salida, errores, limite_s):
         try:
             return proceso.wait(timeout=limite_s), 'ok'
         except subprocess.TimeoutExpired:
-            proceso.send_signal(signal.SIGINT)
+            # En Windows no hay SIGINT para otro proceso: se lo termina.
+            proceso.terminate() if WINDOWS else proceso.send_signal(signal.SIGINT)
             try:
                 return proceso.wait(timeout=30), 'tiempo agotado'
             except subprocess.TimeoutExpired:
@@ -124,8 +141,8 @@ def correr(c_plan, experimento, versiones, claude, version_claude, receptor, car
     trabajo = Path(tempfile.mkdtemp(prefix=f"banco-{c_plan['id']}-"))
     repo = trabajo / 'repo'
     preparar_repo(repo, c_plan['tarea'])
-    pedido = (TAREAS / c_plan['tarea'] / 'pedido.md').read_text()
-    prompt = (BANCO / version['plantilla']).read_text().replace('{pedido}', pedido)
+    pedido = (TAREAS / c_plan['tarea'] / 'pedido.md').read_text(encoding='utf-8')
+    prompt = (BANCO / version['plantilla']).read_text(encoding='utf-8').replace('{pedido}', pedido)
     c = comando(claude, version, prompt)
 
     receptor.vaciar()
@@ -137,16 +154,17 @@ def correr(c_plan, experimento, versiones, claude, version_claude, receptor, car
     duracion = time.monotonic() - t0
     time.sleep(2)  # los últimos eventos de telemetría llegan después de que el proceso termina
     eventos, tramos = receptor.vaciar()
-    (destino / 'otel.jsonl').write_text(''.join(json.dumps(e, ensure_ascii=False) + '\n' for e in eventos))
-    (destino / 'trazas.jsonl').write_text(''.join(json.dumps(t, ensure_ascii=False) + '\n' for t in tramos))
+    (destino / 'otel.jsonl').write_text(''.join(json.dumps(e, ensure_ascii=False) + '\n' for e in eventos), encoding='utf-8')
+    (destino / 'trazas.jsonl').write_text(''.join(json.dumps(t, ensure_ascii=False) + '\n' for t in tramos), encoding='utf-8')
 
     subprocess.run([*GIT, 'add', '-A'], cwd=repo, check=True)
-    cambios = subprocess.run([*GIT, 'diff', '--cached', '--binary'], cwd=repo, capture_output=True, text=True).stdout
-    (destino / 'cambios.patch').write_text(cambios)
+    cambios = subprocess.run([*GIT, 'diff', '--cached', '--binary'], cwd=repo, capture_output=True, text=True,
+                             encoding='utf-8', errors='replace').stdout
+    (destino / 'cambios.patch').write_text(cambios, encoding='utf-8')
     evaluacion = evaluar(c_plan['tarea'], repo, python=str(PYTHON_BANCO))
-    (destino / 'evaluacion.json').write_text(json.dumps(evaluacion, ensure_ascii=False, indent=2))
+    (destino / 'evaluacion.json').write_text(json.dumps(evaluacion, ensure_ascii=False, indent=2), encoding='utf-8')
 
-    stream = (destino / 'stream.jsonl').read_text()
+    stream = (destino / 'stream.jsonl').read_text(encoding='utf-8', errors='replace')
     inicio_sesion = next((json.loads(l) for l in stream.splitlines()
                           if l.startswith('{') and json.loads(l).get('subtype') == 'init'), {})
     meta = dict(c_plan, experimento=experimento['nombre'], inicio=inicio.isoformat(),
@@ -157,9 +175,9 @@ def correr(c_plan, experimento, versiones, claude, version_claude, receptor, car
                 tramos_de_otra_traza=sum(t['_traza'] != traza for t in tramos),
                 fuente_clave=inicio_sesion.get('apiKeySource'),
                 toco_banco=str(TAREAS) in stream or '/tareas/T' in stream)
-    (destino / 'corrida.json').write_text(json.dumps(meta, ensure_ascii=False, indent=2))
+    (destino / 'corrida.json').write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding='utf-8')
     if not conservar:
-        shutil.rmtree(trabajo)
+        borrar(trabajo)
     return meta, evaluacion
 
 
@@ -179,7 +197,11 @@ def main():
             print(f"{c['orden']:>3} {c['id']}")
         return
     # Las rutas relativas del comando se fijan acá, porque Claude Code corre dentro del repo de cada corrida.
-    claude = [os.path.abspath(t) if os.path.exists(t) else t for t in shlex.split(args.claude)]
+    # En Windows, shlex se comería las barras invertidas de las rutas: se pasan a barras comunes.
+    partes = shlex.split(args.claude.replace('\\', '/') if WINDOWS else args.claude)
+    if WINDOWS:  # ".venv/Scripts/python" también vale sin el .exe
+        partes = [t + '.exe' if not os.path.exists(t) and os.path.exists(t + '.exe') else t for t in partes]
+    claude = [os.path.abspath(t) if os.path.exists(t) else t for t in partes]
     if 'ANTHROPIC_API_KEY' not in os.environ and 'claude_falso' not in args.claude:
         sys.exit('Falta ANTHROPIC_API_KEY con la clave de la tesis. No se usa ninguna otra credencial.')
 
@@ -187,7 +209,7 @@ def main():
     carpeta = BANCO / 'corridas' / experimento['nombre']
     carpeta.mkdir(parents=True, exist_ok=True)
     plan_json = json.dumps(dict(experimento=experimento, plan=plan), ensure_ascii=False, indent=2)
-    (carpeta / 'plan.json').write_text(plan_json)
+    (carpeta / 'plan.json').write_text(plan_json, encoding='utf-8')
     version_claude = subprocess.run([*claude, '--version'], capture_output=True, text=True).stdout.strip()
     pendientes = [c for c in plan if not (carpeta / c['id'] / 'corrida.json').exists()]
     print(f"{experimento['nombre']}: {len(plan)} corridas, faltan {len(pendientes)}. Claude Code {version_claude}.")

@@ -106,7 +106,7 @@ def main():
 
     titulo = prompt.splitlines()[0]
     tarea = next(d for d in (BANCO / 'tareas').iterdir() if d.name.startswith('T')
-                 and (d / 'pedido.md').read_text().splitlines()[0] == titulo)
+                 and (d / 'pedido.md').read_text(encoding='utf-8').splitlines()[0] == titulo)
     if not cortada and azar.random() < float(os.environ.get('CLAUDE_FALSO_EXITO', 0.7)):
         shutil.copytree(tarea / 'solucion', os.getcwd(), dirs_exist_ok=True)
     telemetria(eventos)

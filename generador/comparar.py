@@ -11,7 +11,8 @@ Cada `<carpeta>` tiene una subcarpeta por corrida. Lee dos formatos, y los recon
   leído con `rootshift.py`.
 - Banco Pulso: lo que deja `banco/herramientas/corredor.py` (una carpeta con `corrida.json`), leído con
   `claude_code.py`.
-Cada `--b` es una comparación contra `--a`: con tres brazos (A, A' y B) se pide `--a A --b A' --b B` y
+Sin `--salida`, los informes van a `resultados/comparaciones/<carpeta>/`, con el nombre de la carpeta de las
+corridas (o de las carpetas, unidas con `+`). Cada `--b` es una comparación contra `--a`: con tres brazos (A, A' y B) se pide `--a A --b A' --b B` y
 salen dos informes. Si los brazos corrieron en tandas aparte (como la calibración de T09 a T11), se pasan
 las dos carpetas, y el control de orden intercalado lo va a marcar.
 
@@ -57,6 +58,8 @@ from formato import COLUMNAS, METRICAS
 CAMPO_BRAZO = 'arm'
 CAMPO_BRAZO_BANCO = 'version'
 CAMPO_BASE = 'base'
+# Sin --salida, los informes van acá y no a la carpeta de las corridas, para no mezclarlos con los datos.
+COMPARACIONES = Path(__file__).resolve().parent / 'resultados' / 'comparaciones'
 BLOQUEAN = ('error', 'sin brazo', 'modelo distinto')
 NOMBRE_METRICA = {m: generador.NOMBRES[m][0] for m in METRICAS}
 
@@ -410,12 +413,16 @@ def _pares(lista):
     return dict(x.split('=', 1) for x in lista or [])
 
 
+def salida_por_defecto(carpetas):
+    return COMPARACIONES / '+'.join(_slug(Path(c).resolve().name) for c in carpetas)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('carpeta', type=Path, nargs='+')
     ap.add_argument('--a', required=True, help='brazo de referencia')
     ap.add_argument('--b', required=True, action='append', help='brazo a comparar (se puede repetir)')
-    ap.add_argument('--salida', type=Path, help='carpeta de los informes (por defecto, la de las corridas)')
+    ap.add_argument('--salida', type=Path, help='carpeta de los informes (por defecto, resultados/comparaciones/<carpeta>)')
     ap.add_argument('--campo-brazo', help='por defecto, arm en Rootshift y version en el banco')
     ap.add_argument('--campo-base', default=CAMPO_BASE)
     ap.add_argument('--excluir', action='append', metavar='CORRIDA=MOTIVO')
@@ -424,7 +431,7 @@ def main(argv=None):
 
     corridas = leer_corridas(args.carpeta, args.campo_brazo, args.campo_base,
                              _pares(args.excluir), _pares(args.eval_a_story))
-    salida = args.salida or args.carpeta[0]
+    salida = args.salida or salida_por_defecto(args.carpeta)
     salida.mkdir(parents=True, exist_ok=True)
     bloqueado = False
     for b in args.b:

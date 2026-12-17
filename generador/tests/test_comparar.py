@@ -352,3 +352,19 @@ def test_banco_corrida_que_toco_el_banco(tmp_path):
     (d / 'T01-B-01' / 'corrida.json').write_text(json.dumps({**meta, 'toco_banco': True}), encoding='utf-8')
     c = _control(comparar.comparar(comparar.leer_corridas(d), 'A', 'B'), 'ninguna corrida tocó el banco')
     assert c['ok'] is False and c['detalle'] == 'T01-B-01'
+
+
+def test_sin_salida_no_escribe_en_la_carpeta_de_las_corridas(tmp_path, monkeypatch):
+    monkeypatch.setattr(comparar, 'COMPARACIONES', tmp_path / 'comparaciones')
+    corridas = _banco(tmp_path / 'mi-experimento', ['T01-A-01', 'T01-B-01'])
+    antes = sorted(p.name for p in corridas.iterdir())
+    assert comparar.main([str(corridas), '--a', 'A', '--b', 'B']) == 0
+    assert sorted(p.name for p in corridas.iterdir()) == antes
+    assert sorted(p.name for p in (tmp_path / 'comparaciones' / 'mi-experimento').iterdir()) == [
+        'informe_A_vs_B.json', 'informe_A_vs_B.md']
+
+
+def test_sin_salida_con_dos_carpetas_las_une(tmp_path, monkeypatch):
+    monkeypatch.setattr(comparar, 'COMPARACIONES', tmp_path)
+    assert comparar.salida_por_defecto([BANCO / 'calibracion-t09-t11', BANCO / 'calibracion-t09-t11-b']) == \
+        tmp_path / 'calibracion-t09-t11+calibracion-t09-t11-b'

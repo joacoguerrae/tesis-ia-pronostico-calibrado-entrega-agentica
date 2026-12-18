@@ -415,15 +415,48 @@ def test_corrio_y_fallo_las_evals_entra_con_exito_0(tmp_path):
     assert fila.estado == 'entra' and fila.exito == 0 and fila.escenarios_pasados == 7
 
 
-@pytest.mark.parametrize('status, estado', [('no-corrió', 'no corrió'), ('cortada por cuota', 'cortada por cuota'),
-                                            ('reintento', 'reintento'), ('otra cosa', 'fuera por el harness')])
-def test_status_distinto_de_corrio_queda_afuera(tmp_path, status, estado):
+@pytest.mark.parametrize('status, estado', [('no-corrió', 'no corrió'), ('cortada por cuota', 'cortada por cuota')])
+def test_no_corrio_y_cortada_por_cuota_quedan_afuera(tmp_path, status, estado):
     _smoke(tmp_path, status=status, excluded_from_comparisons=False, reason='la cuota semanal',
            retry_of='smoke-haiku-registro-0')
     fila = _fila(tmp_path)
     assert fila.estado == estado
     assert f"status '{status}'" in fila.motivo and 'la cuota semanal' in fila.motivo
     assert 'retry_of: smoke-haiku-registro-0' in fila.motivo
+
+
+def test_un_reintento_por_infraestructura_entra_en_lugar_de_la_caida(tmp_path):
+    # Pasó en el Bloque 2 de Rootshift: exp-b2-filtrar-B-r3 se cortó y la reemplazó su retry1.
+    _smoke(tmp_path, 'r3', status='otra cosa', excluded_from_comparisons=True, reason='se cortó')
+    _smoke(tmp_path, 'r3-retry1', status='reintento-infra', excluded_from_comparisons=False, retry_of='r3')
+    assert _fila(tmp_path, 'r3').estado == 'fuera por el harness'
+    fila = _fila(tmp_path, 'r3-retry1')
+    assert fila.estado == 'entra' and fila.exito == 1
+    assert 'reintento-infra' in fila.motivo and 'retry_of: r3' in fila.motivo
+
+
+def test_un_reintento_excluido_queda_afuera(tmp_path):
+    _smoke(tmp_path, status='reintento-infra', excluded_from_comparisons=True, retry_of='r3')
+    assert _fila(tmp_path).estado == 'fuera por el harness'
+
+
+@pytest.mark.parametrize('campo, status', [('retry_of', 'reintento-infra'), ('replaces_rep', 'corrió')])
+def test_una_rep_y_la_que_reemplaza_no_entran_juntas(tmp_path, campo, status):
+    _smoke(tmp_path, 'r3', excluded_from_comparisons=False)
+    _smoke(tmp_path, 'r3-bis', status=status, excluded_from_comparisons=False, **{campo: 'r3'})
+    fila = _fila(tmp_path, 'r3-bis')
+    assert fila.estado == 'error' and 'contaría dos veces' in fila.motivo
+    # Sacar una de las dos a mano lo resuelve.
+    df = comparar.leer_corridas(tmp_path, excluir={'r3': 'se cayó'}).set_index('corrida')
+    assert df.loc['r3-bis', 'estado'] == 'entra'
+
+
+@pytest.mark.parametrize('status, dice', [('otra cosa', 'no es un status del plan'), (None, 'no es un status del plan'),
+                                          ('reintento-infra', 'no dice a qué rep reemplaza')])
+def test_un_status_que_no_se_entiende_frena(tmp_path, status, dice):
+    _smoke(tmp_path, status=status, excluded_from_comparisons=False)
+    fila = _fila(tmp_path)
+    assert fila.estado == 'error' and dice in fila.motivo
 
 
 def test_no_corrio_sin_ledger_se_lista_con_su_story(tmp_path):

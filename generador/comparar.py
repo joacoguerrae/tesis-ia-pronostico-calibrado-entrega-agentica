@@ -28,10 +28,12 @@ Qué pasa con cada corrida (regla fijada antes de ver datos):
 - no corrió: no hay outcome del delivery loop en Rootshift, o no hay evaluación en el banco (se cayó
   antes de terminar). Queda afuera y se lista.
 - fuera por el harness (Rootshift v5.2): el `provenance.json` dice que la corrida no cuenta, porque su
-  `status` no es "corrió" (no-corrió, cortada por cuota, reintento) o porque trae
-  `excluded_from_comparisons: true`. Queda afuera y se lista con el motivo. Una rep que corrió y falló las
-  evals tiene status "corrió": entra con éxito 0. Si el provenance dice "corrió" pero no hay outcome, o
-  su brazo no coincide con el de `run-start.json`, es un error y frena.
+  `status` es "no-corrió" o "cortada por cuota", o porque trae `excluded_from_comparisons: true`. Queda
+  afuera y se lista con el motivo. Una rep que corrió y falló las evals tiene status "corrió": entra con
+  éxito 0. Un reintento por infraestructura ("reintento-infra") es la rep que ocupa el lugar de la que se
+  cayó: entra, y el informe dice a cuál reemplaza. Frenan como error: un status que no está en el plan, un
+  reintento que no dice a cuál reemplaza, una rep que entra junto con la que reemplaza (contaría dos
+  veces), una que cuenta pero no tiene outcome, y un brazo distinto al de `run-start.json`.
 - excluida: la sacó a mano quien analiza, con `--excluir corrida=motivo`. El motivo queda en el informe.
 - error, sin brazo o modelo distinto: la corrida existe pero no se puede usar tal cual. Frenan el
   informe hasta que se arregle el dato o se excluya la corrida con su motivo; nunca se descartan solas.
@@ -66,6 +68,9 @@ CAMPO_BASE = 'base'
 # Sin --salida, los informes van acá y no a la carpeta de las corridas, para no mezclarlos con los datos.
 COMPARACIONES = Path(__file__).resolve().parent / 'resultados' / 'comparaciones'
 BLOQUEAN = ('error', 'sin brazo', 'modelo distinto')
+# Los status del plan congelado de Rootshift. Cualquier otro frena: no se descarta lo que no se conoce.
+STATUS_CUENTA = ('corrió', 'reintento-infra')
+STATUS_AFUERA = {'no-corrió': 'no corrió', 'cortada por cuota': 'cortada por cuota'}
 NOMBRE_METRICA = {m: generador.NOMBRES[m][0] for m in METRICAS}
 
 
@@ -96,19 +101,36 @@ def _provenance(d):
     return json.loads(archivo.read_text(encoding='utf-8')) if archivo.exists() else None
 
 
-def _fuera_por_provenance(prov):
-    """Si el harness dice que la corrida no cuenta: (estado, motivo). Si cuenta, None."""
+def _por_provenance(prov):
+    """Estado y motivo de la corrida según el harness: si entra, si queda afuera o si hay un error."""
     status = prov.get('status')
     detalle = '; '.join(f'{k}: {prov[k]}' for k in ('reason', 'quota_cutoff_reason', 'retry_of', 'replaces_rep')
                         if prov.get(k))
-    if status != 'corrió':
-        estado = {'no-corrió': 'no corrió', 'cortada por cuota': 'cortada por cuota',
-                  'reintento': 'reintento'}.get(status, 'fuera por el harness')
-        return estado, f'provenance: status {status!r}' + (f' ({detalle})' if detalle else '')
+    dice = f'provenance: status {status!r}' + (f' ({detalle})' if detalle else '')
+    if status in STATUS_AFUERA:
+        return STATUS_AFUERA[status], dice
     if prov.get('excluded_from_comparisons') is True:
         motivo = prov.get('note') or prov.get('reason') or 'sin motivo anotado'
         return 'fuera por el harness', f'provenance: excluded_from_comparisons ({motivo})'
-    return None
+    if status not in STATUS_CUENTA:
+        return 'error', f'{dice}: no es un status del plan'
+    if status == 'reintento-infra':
+        if not prov.get('retry_of'):
+            return 'error', f'{dice}: no dice a qué rep reemplaza (retry_of)'
+        return 'entra', dice
+    return 'entra', f'reemplaza a {prov["replaces_rep"]}' if prov.get('replaces_rep') else ''
+
+
+def _contadas_dos_veces(df):
+    """Marca como error la rep que entra junto con la que reemplaza: ocupan el mismo lugar del plan."""
+    nombre = df.corrida.str.split('/').str[-1]
+    entran = set(nombre[df.estado == 'entra'])
+    for i in df.index[df.estado == 'entra']:
+        for campo in ('retry_of', 'replaces_rep'):
+            original = df.at[i, campo] if campo in df else None
+            if isinstance(original, str) and original in entran:
+                df.loc[i, ['estado', 'motivo']] = ['error', f'reemplaza a {original} ({campo}), que también entra: '
+                                                            'contaría dos veces']
 
 
 def _fila_rootshift(d, campo_brazo, campo_base, eval_a_story):
@@ -121,13 +143,15 @@ def _fila_rootshift(d, campo_brazo, campo_base, eval_a_story):
         fila.update(prov_status=prov.get('status'), prov_excluida=prov.get('excluded_from_comparisons'),
                     bloque=prov.get('block'), ronda=prov.get('round'), semilla=prov.get('seed'),
                     retry_of=prov.get('retry_of'), replaces_rep=prov.get('replaces_rep'))
-    fuera = _fuera_por_provenance(prov) if prov is not None else None
+        estado, motivo = _por_provenance(prov)
+        fila.update(estado=estado, motivo=motivo)
+    fuera = (fila['estado'], fila['motivo']) if fila['estado'] != 'entra' else None
     outcomes = [o for o in rootshift._jsonl(rootshift.ubicar(d, 'outcomes'))
                 if o.get('loop') == 'capability-delivery-loop']
 
     if fuera is None and not outcomes:
         if prov is not None:
-            fila.update(estado='error', motivo='el provenance dice que corrió, pero no hay outcome del delivery loop')
+            fila.update(estado='error', motivo='el provenance dice que cuenta, pero no hay outcome del delivery loop')
         else:
             fila.update(estado='no corrió', motivo='sin outcome del delivery loop')
     elif outcomes:
@@ -199,6 +223,7 @@ def leer_corridas(carpetas, campo_brazo=None, campo_base=CAMPO_BASE, excluir=Non
         if not cual.any():
             raise ValueError(f'--excluir {nombre}: no hay ninguna corrida con ese nombre')
         df.loc[cual, ['estado', 'motivo']] = ['excluida', motivo]
+    _contadas_dos_veces(df)
     for c in ['tarea', 'inicio', 'version', 'run_id', 'eval_pin', 'rootshift', 'claude_code', 'experimento',
               'toco_banco'] + list(METRICAS):
         if c not in df:

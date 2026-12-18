@@ -211,9 +211,10 @@ def _lista(metricas):
 
 def veredicto(facts, a, b):
     """Veredicto de eficiencia y guarda del éxito, a partir de los facts de comparar()."""
-    c = casos(facts[facts.metrica.isin(EFICIENCIA)])
+    eficiencia = facts[facts.metrica.isin(EFICIENCIA)]
+    c = casos(eficiencia)
     v, afirma = combinar(c)
-    n = int(facts.n_tareas.max())
+    n = int(eficiencia.n_tareas.max())  # puede haber tareas con éxito medido y sin eficiencia
     mejoran, empeoran = list(c.index[c.mejor]), list(c.index[c.peor])
     if v == 'b domina':
         texto = (f'{b} domina a {a} en eficiencia: mejora en {_lista(mejoran)} y no empeora más allá '

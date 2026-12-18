@@ -475,12 +475,55 @@ def test_no_corrio_sin_ledger_se_lista_con_su_story(tmp_path):
     assert fila.estado == 'no corrió' and fila.tarea == '03-us-registro' and fila.brazo == 'B'
 
 
-def test_corrio_sin_outcome_frena(tmp_path):
+def test_corrio_sin_entregar_entra_con_exito_0_y_sin_eficiencia(tmp_path):
+    # Pasó en los Bloques 4 a 6 de Rootshift: la sesión frenó en la revisión previa y terminó sin outcome.
     d = _smoke(tmp_path, excluded_from_comparisons=False)
-    (d / 'ledger' / 'outcomes.jsonl').write_text('')
+    (d / 'ledger' / 'outcomes.jsonl').unlink()
     fila = _fila(tmp_path)
-    assert fila.estado == 'error' and 'no hay outcome' in fila.motivo
-    assert fila.estado in comparar.BLOQUEAN
+    assert fila.estado == 'entra' and fila.exito == 0 and not fila.entrego
+    assert fila[['costo_usd', 'tokens_entrada', 'tokens_salida', 'pasos', 'duracion_s']].isna().all()
+    assert fila.gasto_usd == pytest.approx(0.268, abs=0.001) and 'no entregó' in fila.motivo
+    assert fila.tarea == '03-us-registro' and fila.modelo_ok
+
+
+@pytest.mark.parametrize('borrar, falta', [('claude-session.stream.jsonl', 'el resultado final'),
+                                           ('post-eval', 'la eval independiente'),
+                                           ('ledger/telemetry.jsonl', 'la fila effort')])
+def test_sin_outcome_y_sin_pruebas_de_que_termino_frena(tmp_path, borrar, falta):
+    d = _smoke(tmp_path, excluded_from_comparisons=False)
+    (d / 'ledger' / 'outcomes.jsonl').unlink()
+    shutil.rmtree(d / borrar) if (d / borrar).is_dir() else (d / borrar).unlink()
+    fila = _fila(tmp_path)
+    assert fila.estado in comparar.BLOQUEAN and 'no hay outcome' in fila.motivo and falta in fila.motivo
+
+
+def test_el_informe_avisa_que_hubo_corridas_sin_entregar(tmp_path):
+    for i, (brazo, modelo_entrego) in enumerate([('A', True), ('B', False)]):
+        d = _smoke(tmp_path, brazo, excluded_from_comparisons=False, arm=brazo)
+        arranque = json.loads((d / 'run-start.json').read_text(encoding='utf-8'))
+        (d / 'run-start.json').write_text(json.dumps({**arranque, 'arm': brazo}), encoding='utf-8')
+        if not modelo_entrego:
+            (d / 'ledger' / 'outcomes.jsonl').unlink()
+    res = comparar.comparar(comparar.leer_corridas(tmp_path), 'A', 'B')
+    assert not res['bloqueos']
+    assert res['sin_entrega']['por_brazo'] == {'A': 0, 'B': 1}
+    assert res['sin_entrega']['stories_sin_eficiencia'] == ['03-us-registro']
+    assert 'terminaron sin entregar' in comparar.a_markdown(res)
+    assert json.loads(comparar.a_json(res))['veredicto']['veredicto'] == 'sin conclusión'
+
+
+@pytest.mark.parametrize('falla, exito, pasados', [(None, 1, 10), ('06-ev-filtrar-salas', 0, 10),
+                                                   ('06-ev-registro', 0, 3)])
+def test_el_exito_mira_la_eval_de_la_story_y_las_de_regresion(tmp_path, falla, exito, pasados):
+    # post-eval trae la eval de la story primero y las de regresión después.
+    d = _smoke(tmp_path, excluded_from_comparisons=False)
+    indice = d / 'post-eval' / 'index.jsonl'
+    story = json.loads(indice.read_text(encoding='utf-8').splitlines()[0])
+    filas = [story, {**story, 'eval': '06-ev-filtrar-salas', 'passed': 7, 'total': 7}]
+    filas = [{**f, 'verdict': 'fail', 'passed': 3} if f['eval'] == falla else f for f in filas]
+    indice.write_text('\n'.join(map(json.dumps, filas)) + '\n', encoding='utf-8')
+    fila = _fila(tmp_path)
+    assert fila.exito == exito and fila.escenarios_pasados == pasados and fila.escenarios == 10
 
 
 def test_brazo_distinto_entre_run_start_y_provenance_frena(tmp_path):

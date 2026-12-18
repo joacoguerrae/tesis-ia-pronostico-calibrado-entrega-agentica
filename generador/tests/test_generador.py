@@ -175,6 +175,15 @@ def test_con_una_sola_tarea_la_guarda_del_exito_queda_incierta():
     assert v['guarda'] == 'incierto' and 'al menos 2' in v['texto_guarda']
 
 
+def test_el_veredicto_cuenta_las_tareas_con_eficiencia():
+    # Tareas con éxito medido pero sin entrega: no suman a la eficiencia ni a su cuenta de tareas.
+    df = copia_de_a(corridas(tareas=6), factor_costo=0.5)
+    df.loc[(df.version == 'B') & df.tarea.isin(['t0', 't1']), [c for c in COLUMNAS[4:]]] = np.nan
+    facts = comparar(df, 'A', 'B').set_index('metrica', drop=False)
+    assert facts.loc['exito', 'n_tareas'] == 6 and facts.loc['costo_usd', 'n_tareas'] == 4
+    assert '(4 tareas)' in veredicto(facts, 'A', 'B')['texto']
+
+
 def test_con_dos_tareas_ya_hay_test():
     facts = comparar(copia_de_a(corridas(tareas=2), factor_costo=0.5), 'A', 'B').set_index('metrica')
     assert facts.loc['costo_usd', 'estado'] == 'diferencia'

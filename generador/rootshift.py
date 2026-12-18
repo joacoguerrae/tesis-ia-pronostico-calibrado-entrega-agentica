@@ -25,7 +25,9 @@ Cómo se arma cada columna:
 - repeticion: el orden de la corrida dentro de su versión y tarea, por hora de inicio.
 - exito: 1 si el outcome es `done` y la eval quedó en `pass`, sin archivos modificados y sin tocar las
   evals. Se usa la medición independiente sobre el `main` final si está; si no, la última eval del loop,
-  que puede haber corrido en la rama de la story antes del merge. También quedan los escenarios.
+  que puede haber corrido en la rama de la story antes del merge. También quedan los escenarios. La
+  medición independiente del experimento corre la eval de la story y las de regresión: tienen que pasar
+  todas, y los escenarios son los de la story.
 - tokens y pasos: de la fila `effort` con `scope: session`. Esa fila ya incluye a los subagentes: sus
   tokens coinciden con el `modelUsage` de Claude Code y sus mensajes con los del agente principal más los
   subagentes. Las filas con `scope: agent` son el detalle por subagente y no se suman, porque se
@@ -129,6 +131,62 @@ def _tarea(outcome, evals, eval_a_story):
     return stories.pop(), True
 
 
+def _eval_final(carpeta, evals):
+    """La medición independiente: si pasaron todas las evals, y la fila de la eval de la story.
+
+    `post-eval/index.jsonl` trae una fila por eval (la de la story y las de regresión). De cada eval vale la
+    última vez que corrió. Sin medición independiente se usa la última eval del loop.
+    """
+    independiente = _jsonl(ubicar(carpeta, 'independiente'))
+    por_eval = {e.get('eval'): e for e in independiente} or {None: (evals or [{}])[-1]}
+    pasa = all(e.get('verdict') == 'pass' and not e.get('dirty') and e.get('tamper_ok', True)
+               for e in por_eval.values())
+    archivo = carpeta / 'run-start.json'
+    de_la_story = json.loads(archivo.read_text(encoding='utf-8')).get('eval') if archivo.exists() else None
+    return pasa, por_eval.get(de_la_story, list(por_eval.values())[-1]), bool(independiente)
+
+
+def sin_entrega(carpeta):
+    """La fila de una corrida que terminó sin cerrar la entrega: éxito 0 y sin métricas de eficiencia.
+
+    Su costo y su duración son los de haber parado, no los de entregar: van aparte, en `gasto_usd`. Pide
+    pruebas de que la sesión terminó sola y de que se midió el resultado; si faltan, puede ser una corrida
+    cortada o una carpeta incompleta, y es un error.
+    """
+    carpeta = Path(carpeta)
+    telemetria = _jsonl(ubicar(carpeta, 'telemetria'))
+    resultados = [e for e in _jsonl(carpeta / 'claude-session.stream.jsonl') if e.get('type') == 'result']
+    sesion = [e for e in telemetria if e['kind'] == 'effort' and e.get('scope') == 'session']
+    faltan = [que for que, esta in [
+        ('el resultado final de la sesión', resultados and not resultados[-1].get('is_error')),
+        ('la fila effort de sesión', len(sesion) == 1),
+        ('la eval independiente', ubicar(carpeta, 'independiente').exists())] if not esta]
+    if faltan:
+        raise ValueError(f"no hay outcome del delivery loop y falta {', '.join(faltan)}")
+    sesion = sesion[0]
+    agentes = [e for e in telemetria if e['kind'] == 'effort' and e.get('scope') == 'agent']
+    arranque = json.loads((carpeta / 'run-start.json').read_text(encoding='utf-8'))
+    _, eval_story, _ = _eval_final(carpeta, [])
+    return dict(
+        version=f"{sesion['claude_code_model']}/{sesion['claude_code_effort']}/{sesion['method_commit']}",
+        tarea=arranque['story'],
+        exito=0.0,
+        **dict.fromkeys(['costo_usd', 'tokens_entrada', 'tokens_salida', 'pasos', 'duracion_s'], float('nan')),
+        gasto_usd=_costo(carpeta),
+        corrida=carpeta.name,
+        run_id=sesion.get('run_id') or carpeta.name,
+        inicio=pd.Timestamp(arranque['at']),
+        escenarios_pasados=eval_story.get('passed'),
+        escenarios=eval_story.get('total'),
+        eval=eval_story.get('eval'),
+        eval_pin=eval_story.get('pin'),
+        eval_independiente=True,
+        rootshift=sesion.get('rootshift_version'),
+        claude_code=sesion.get('claude_code_version'),
+        **_control_modelo(sesion['claude_code_model'], sesion, agentes),
+    )
+
+
 def corrida(carpeta, eval_a_story=None):
     """Una fila por carpeta de corrida, con las columnas del formato y las de control."""
     carpeta = Path(carpeta)
@@ -144,11 +202,9 @@ def corrida(carpeta, eval_a_story=None):
     sesion = sesion[0]
     agentes = [e for e in telemetria if e['kind'] == 'effort' and e.get('scope') == 'agent']
     evals = _jsonl(carpeta / 'eval-reports' / 'index.jsonl')
-    independiente = _jsonl(ubicar(carpeta, 'independiente'))
-    ultima = (independiente or evals or [{}])[-1]
+    eval_ok, ultima, independiente = _eval_final(carpeta, evals)
     tarea, tarea_por_eval = _tarea(outcome, evals, eval_a_story or {})
 
-    eval_ok = (ultima.get('verdict') == 'pass' and not ultima.get('dirty') and ultima.get('tamper_ok', True))
     return dict(
         version=f"{inicio['claude_code_model']}/{inicio['claude_code_effort']}/{inicio['method_commit']}",
         tarea=tarea,
@@ -170,7 +226,7 @@ def corrida(carpeta, eval_a_story=None):
         eval_pin=ultima.get('pin'),
         eval_commit=ultima.get('app_commit'),
         eval_rama=ultima.get('app_branch'),
-        eval_independiente=bool(independiente),
+        eval_independiente=independiente,
         disposicion='experimento' if (carpeta / 'ledger').is_dir() else 'piloto',
         rebotes=outcome.get('bounces'),
         rondas_de_revision=max((a.get('review_round') or 0 for a in agentes), default=0),

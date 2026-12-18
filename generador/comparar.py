@@ -22,9 +22,15 @@ en el evento run-start de la telemetría), en el campo `--campo-brazo` (por defe
 el campo `version` de `corrida.json` (A o B), salvo que se pida otro. La configuración de cada brazo
 (modelo, esfuerzo y commit del método, o plantilla en el banco) se muestra al lado.
 
-Qué pasa con cada corrida (regla fijada antes de ver datos):
+Qué pasa con cada corrida (regla fijada antes de ver datos, salvo lo que se aclara):
 - entra: se leyó bien, es de uno de los dos brazos y usó el modelo declarado. Una corrida que falla la
   eval entra con éxito 0 y sus métricas: fallar es un resultado, no un motivo para sacarla.
+- entra sin entregar (Rootshift v5.2): el harness dice que corrió, pero la sesión terminó sin cerrar la
+  entrega (por ejemplo, frenó en la revisión previa). Cuenta con éxito 0 y no suma a la eficiencia: lo que
+  gastó es lo que costó parar, no entregar. El informe lo avisa, porque la eficiencia queda calculada solo
+  sobre lo entregado. Si no hay pruebas de que la sesión terminó sola y se midió, es un error y frena.
+  El éxito 0 estaba en el plan del experimento; dejarla fuera de la eficiencia se decidió el 2026-12-18,
+  después de ver que 10 de las 54 corridas habían parado sin entregar.
 - no corrió: no hay outcome del delivery loop en Rootshift, o no hay evaluación en el banco (se cayó
   antes de terminar). Queda afuera y se lista.
 - fuera por el harness (Rootshift v5.2): el `provenance.json` dice que la corrida no cuenta, porque su
@@ -33,7 +39,7 @@ Qué pasa con cada corrida (regla fijada antes de ver datos):
   éxito 0. Un reintento por infraestructura ("reintento-infra") es la rep que ocupa el lugar de la que se
   cayó: entra, y el informe dice a cuál reemplaza. Frenan como error: un status que no está en el plan, un
   reintento que no dice a cuál reemplaza, una rep que entra junto con la que reemplaza (contaría dos
-  veces), una que cuenta pero no tiene outcome, y un brazo distinto al de `run-start.json`.
+  veces) y un brazo distinto al de `run-start.json`.
 - excluida: la sacó a mano quien analiza, con `--excluir corrida=motivo`. El motivo queda en el informe.
 - error, sin brazo o modelo distinto: la corrida existe pero no se puede usar tal cual. Frenan el
   informe hasta que se arregle el dato o se excluya la corrida con su motivo; nunca se descartan solas.
@@ -153,7 +159,12 @@ def _fila_rootshift(d, campo_brazo, campo_base, eval_a_story):
 
     if fuera is None and not outcomes:
         if prov is not None:
-            fila.update(estado='error', motivo='el provenance dice que cuenta, pero no hay outcome del delivery loop')
+            try:
+                fila.update(rootshift.sin_entrega(d), entrego=False)
+                nota = f"no entregó: éxito 0, sin eficiencia (gastó USD {_num(fila['gasto_usd'], 2, signo=False)})"
+                fila['motivo'] = '; '.join(x for x in (fila['motivo'], nota) if x)
+            except Exception as e:
+                fila.update(estado='error', motivo=str(e) if isinstance(e, ValueError) else f'{type(e).__name__}: {e}')
         else:
             fila.update(estado='no corrió', motivo='sin outcome del delivery loop')
     elif outcomes:
@@ -230,6 +241,7 @@ def leer_corridas(carpetas, campo_brazo=None, campo_base=CAMPO_BASE, excluir=Non
               'toco_banco'] + list(METRICAS):
         if c not in df:
             df[c] = np.nan
+    df['entrego'] = df['entrego'].map(lambda v: v is not False) if 'entrego' in df else True
     return df
 
 
@@ -296,8 +308,12 @@ def controles(usadas, a, b, campo_base=CAMPO_BASE):
     res.append(_control('orden intercalado: en ninguna story un brazo corrió entero antes que el otro',
                         not seguidas, ('un brazo entero antes que el otro en: ' + ', '.join(seguidas)) if seguidas else ''))
 
-    sin_costo = x.corrida[x.costo_usd.isna()].tolist()
+    sin_costo = x.corrida[x.costo_usd.isna() & x.entrego].tolist()
     res.append(_control('todas las corridas tienen costo', not sin_costo, ', '.join(sin_costo)))
+    if not banco:
+        pararon = x[~x.entrego].groupby(['brazo', 'tarea']).size()
+        res.append(_control('todas las corridas entregaron', pararon.empty,
+                            '; '.join(f'{br} no entregó {n} en {t}' for (br, t), n in pararon.items())))
 
     if banco:
         experimentos = x.groupby('brazo').experimento.unique()
@@ -350,7 +366,7 @@ def comparar(corridas, a, b, campo_base=CAMPO_BASE, carpeta=None):
                         ic='95 % para la diferencia; 90 % para equivalencia y no inferioridad',
                         test='t pareado por story, Benjamini-Hochberg entre las seis métricas'),
         otros_brazos=sorted(map(str, corridas.brazo[~corridas.brazo.isin([a, b]) & corridas.brazo.notna()].unique())),
-        bloqueos=bloqueos, controles=[], versiones={}, facts=[], veredicto=None,
+        bloqueos=bloqueos, controles=[], versiones={}, sin_entrega=None, facts=[], veredicto=None,
     )
     if not usadas.empty:
         usadas['inicio'] = pd.to_datetime(usadas.inicio)
@@ -362,7 +378,7 @@ def comparar(corridas, a, b, campo_base=CAMPO_BASE, carpeta=None):
             usadas[['corrida', 'repeticion']], on='corrida', how='left')
     res['corridas'] = [
         dict(corrida=r.corrida, run_id=getattr(r, 'run_id', None), brazo=r.brazo, tarea=r.tarea,
-             repeticion=getattr(r, 'repeticion', None), estado=r.estado, motivo=r.motivo,
+             repeticion=getattr(r, 'repeticion', None), estado=r.estado, motivo=r.motivo, entrego=r.entrego,
              **{m: getattr(r, m) for m in METRICAS})
         for r in propias.sort_values(['brazo', 'tarea', 'corrida'], na_position='last').itertuples()]
     if bloqueos:
@@ -373,6 +389,13 @@ def comparar(corridas, a, b, campo_base=CAMPO_BASE, carpeta=None):
     if usadas.empty:
         res['bloqueos'].append('ninguna story tiene corridas de los dos brazos')
         return res
+    if not usadas.entrego.all():
+        entregas = usadas[usadas.entrego].groupby(['tarea', 'brazo']).size().unstack('brazo')
+        ambas = entregas.reindex(columns=[a, b]).dropna().index
+        res['sin_entrega'] = dict(
+            por_brazo={br: int((~usadas.entrego & (usadas.brazo == br)).sum()) for br in (a, b)},
+            corridas_por_brazo={br: int((usadas.brazo == br).sum()) for br in (a, b)},
+            stories_sin_eficiencia=sorted(set(usadas.tarea) - set(ambas)))
     df = usadas.assign(version=usadas.brazo)[COLUMNAS]
     facts = generador.comparar(df, a, b)
     v = generador.veredicto(facts, a, b)
@@ -453,7 +476,15 @@ def a_markdown(res):
     else:
         v = res['veredicto']
         l += ['## Resultado', '', f"- **Eficiencia ({v['veredicto']}).** {v['texto']}",
-              f"- **Éxito ({v['guarda']}).** {v['texto_guarda']}", '', '## Facts', '']
+              f"- **Éxito ({v['guarda']}).** {v['texto_guarda']}"]
+        if res['sin_entrega']:
+            s = res['sin_entrega']
+            cuantas = ' y '.join(f"{s['por_brazo'][br]} de {s['corridas_por_brazo'][br]} en {br}" for br in (a, b))
+            afuera = s['stories_sin_eficiencia']
+            l += [f'- **Ojo: hubo corridas que terminaron sin entregar** ({cuantas}). Cuentan con éxito 0, y la '
+                  'eficiencia se calcula solo sobre las entregadas'
+                  + (f", así que no incluye estas stories: {', '.join(afuera)}" if afuera else '') + '.']
+        l += ['', '## Facts', '']
         l += [f"- {f['texto']}" for f in res['facts']] + ['']
         l += _tabla(['Métrica', 'Estado', 'Cambio', 'IC 95 %', 'q', 'Tareas'],
                     [[f['nombre'], 'sin variación' if f['sin_variacion'] else f['estado'],

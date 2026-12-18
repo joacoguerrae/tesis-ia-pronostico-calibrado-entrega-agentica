@@ -154,6 +154,32 @@ def test_un_veredicto_falso_necesita_un_fact_de_diferencia():
     assert 'sin conclusión' in vistos
 
 
+@pytest.mark.parametrize('factor', [1.0, 0.95, 0.5])
+def test_con_una_sola_tarea_no_hay_conclusion(factor):
+    # Pasó con el Bloque 1 de Rootshift (una story): la A/A salía "b domina" con diferencias en todo.
+    df = copia_de_a(corridas(tareas=1), factor_costo=factor)
+    df.loc[df.version == 'B', 'duracion_s'] *= 0.9
+    facts = comparar(df, 'A', 'B')
+    assert (facts.estado == 'no concluyente').all()
+    assert facts.q.min() >= 0.05
+    v = veredicto(facts, 'A', 'B')
+    assert v['veredicto'] == 'sin conclusión' and 'al menos 2' in v['texto']
+    assert all('nan' not in t for t in facts.texto)
+
+
+def test_con_una_sola_tarea_la_guarda_del_exito_queda_incierta():
+    df = copia_de_a(corridas(tareas=1))
+    df.loc[df.version == 'B', 'exito'] = 1 - df.loc[df.version == 'B', 'exito']
+    df.loc[df.version == 'A', 'exito'] = [0.0, 1.0, 0.0, 1.0]
+    v = veredicto(comparar(df, 'A', 'B'), 'A', 'B')
+    assert v['guarda'] == 'incierto' and 'al menos 2' in v['texto_guarda']
+
+
+def test_con_dos_tareas_ya_hay_test():
+    facts = comparar(copia_de_a(corridas(tareas=2), factor_costo=0.5), 'A', 'B').set_index('metrica')
+    assert facts.loc['costo_usd', 'estado'] == 'diferencia'
+
+
 @pytest.mark.parametrize('factores, esperado', [(dict(factor_costo=0.5), 'b domina'),
                                                  (dict(factor_costo=0.5, duracion_s=1.5), 'trade-off')])
 def test_el_rival_califica_con_la_misma_regla(factores, esperado):

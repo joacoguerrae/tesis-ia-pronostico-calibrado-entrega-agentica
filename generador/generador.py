@@ -11,6 +11,8 @@ estados:
 En el éxito, si todas las corridas de las dos versiones dan lo mismo (todas resueltas o
 ninguna), no hay variación con la que estimar la incertidumbre: el fact queda no
 concluyente y el texto lo dice, en lugar de declarar una equivalencia con intervalo de 0 a 0.
+Con menos de dos tareas tampoco hay con qué estimar la incertidumbre: todos los facts quedan no
+concluyentes y el veredicto es "sin conclusión".
 El texto de cada fact se arma con plantillas a partir de los valores calculados.
 
 El veredicto tiene dos partes, según los roles de las métricas (sección 2.3):
@@ -36,6 +38,8 @@ from scipy import stats
 from formato import MEJORA, METRICAS
 
 ALFA = 0.05
+# El test pareado necesita al menos dos tareas: con una, todo queda no concluyente.
+MIN_TAREAS = 2
 # 5 puntos de éxito; 10 % en las métricas en escala log.
 MARGEN = {'proporcion': 0.05, 'log': np.log(1.10)}
 
@@ -67,6 +71,13 @@ def comparar(df, a, b, alfa=ALFA):
         valores = corridas[m].dropna().unique()
         x = d[m].dropna()
         n = len(x)
+        if n < MIN_TAREAS:
+            # Con una sola tarea no hay variación entre tareas con la que estimar la incertidumbre: sin
+            # IC y sin test. Antes el desvío salía NaN, el p caía en 0 y se declaraba una diferencia.
+            filas.append(dict(metrica=m, tipo=tipo, n_tareas=n, efecto=x.mean() if n else np.nan,
+                              ic_inf=np.nan, ic_sup=np.nan, ic90_inf=np.nan, ic90_sup=np.nan, p=1.0,
+                              valor_unico=valores[0] if tipo == 'proporcion' and len(valores) == 1 else np.nan))
+            continue
         efecto, ee = x.mean(), x.std() / np.sqrt(n)
         t = stats.t(n - 1)
         filas.append(dict(
@@ -101,6 +112,9 @@ def redactar(f, a, b):
         cuantas = 'todas las corridas de las dos versiones resolvieron' if f.valor_unico else \
             'ninguna corrida de las dos versiones resolvió'
         return f'No se puede comparar {nombre} de {a} a {b}: {cuantas} su tarea ({f.n_tareas} tareas).'
+    if f.n_tareas < MIN_TAREAS:
+        return (f'No se puede concluir si {nombre} cambia{n} de {a} a {b}: con {f.n_tareas} tarea no se puede '
+                f'estimar la incertidumbre (hacen falta al menos {MIN_TAREAS}).')
     if f.estado == 'diferencia':
         verbo = 'sube' if f.efecto > 0 else 'baja'
         return (f'De {a} a {b}, {nombre} {verbo}{n} {_valor(f, f.efecto, signo=False)}{unidad} '
@@ -174,6 +188,9 @@ def guarda_exito(facts):
         cuantas = 'todas las corridas de las dos versiones resolvieron' if f.valor_unico else \
             'ninguna corrida de las dos versiones resolvió'
         return 'sin variación', f'sin variación: {cuantas} su tarea'
+    if f.n_tareas < MIN_TAREAS:
+        return 'incierto', (f'con {f.n_tareas} tarea no se puede estimar la incertidumbre '
+                            f'(hacen falta al menos {MIN_TAREAS})')
     if f.estado == 'diferencia':
         estado = 'mejora' if f.efecto > 0 else 'empeora'
         return estado, (f'la tasa de éxito {"sube" if f.efecto > 0 else "baja"} {_valor(f, f.efecto, signo=False)} '
@@ -209,6 +226,9 @@ def veredicto(facts, a, b):
                  f'pero empeora en {_lista(empeoran)}')
     elif v == 'equivalentes':
         texto = f'{a} y {b} son equivalentes en eficiencia'
+    elif n < MIN_TAREAS:
+        texto = (f'Sin conclusión de eficiencia entre {a} y {b}: hacen falta al menos {MIN_TAREAS} tareas para '
+                 f'estimar la incertidumbre')
     else:
         if mejoran:
             bloquean, que = c.index[~(c.mejor | c.no_peor)], 'un empeoramiento'

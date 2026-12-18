@@ -118,7 +118,9 @@ def _por_provenance(prov):
         if not prov.get('retry_of'):
             return 'error', f'{dice}: no dice a qué rep reemplaza (retry_of)'
         return 'entra', dice
-    return 'entra', f'reemplaza a {prov["replaces_rep"]}' if prov.get('replaces_rep') else ''
+    # El harness v5.2 marca "corrió" al reintento que salió bien, y "reintento-infra" a la rep que se cayó.
+    original = prov.get('retry_of') or prov.get('replaces_rep')
+    return 'entra', f'reemplaza a {original}' if original else ''
 
 
 def _contadas_dos_veces(df):

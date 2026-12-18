@@ -435,6 +435,15 @@ def test_un_reintento_por_infraestructura_entra_en_lugar_de_la_caida(tmp_path):
     assert 'reintento-infra' in fila.motivo and 'retry_of: r3' in fila.motivo
 
 
+def test_reintento_como_lo_anota_el_harness(tmp_path):
+    # Las etiquetas reales del Bloque 2: la caída lleva "reintento-infra" y el reintento, "corrió".
+    _smoke(tmp_path, 'r3', status='reintento-infra', excluded_from_comparisons=True, reason='se cortó')
+    _smoke(tmp_path, 'r3-retry1', status='corrió', excluded_from_comparisons=False, retry_of='r3')
+    assert _fila(tmp_path, 'r3').estado == 'fuera por el harness'
+    fila = _fila(tmp_path, 'r3-retry1')
+    assert fila.estado == 'entra' and fila.motivo == 'reemplaza a r3'
+
+
 def test_un_reintento_excluido_queda_afuera(tmp_path):
     _smoke(tmp_path, status='reintento-infra', excluded_from_comparisons=True, retry_of='r3')
     assert _fila(tmp_path).estado == 'fuera por el harness'

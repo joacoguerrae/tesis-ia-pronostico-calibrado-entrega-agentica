@@ -162,16 +162,19 @@ def evaluar(x, real, **etiquetas):
     return filas, resumen_veredicto
 
 
-def correr(df):
+def correr(df, tareas=TAREAS, repartos_aa=REPARTOS_AA, repartos_plantados=REPARTOS_PLANTADOS, por_orden=True):
     """Arma todos los informes. Devuelve las filas A/A, las de los efectos plantados, por cada
     informe sus diferencias por tarea (informes × métricas × tareas), que usa intervalos.py, y una
-    fila de veredicto por informe, incluidos los de efectos opuestos."""
-    tareas = sorted(df.tarea.unique())
+    fila de veredicto por informe, incluidos los de efectos opuestos.
+
+    `tareas` son las cantidades de tareas por informe (None: todas). Con `por_orden=False` no se arma
+    el A/A por orden de corrida."""
+    todas = sorted(df.tarea.unique())
     nulo = {m: 0.0 for m in METRICAS}
     diferencias, veredictos = [], []
 
     def informe(x, real, **etiquetas):
-        d = diferencias_por_tarea(x, 'A', 'B').reindex(tareas)[list(METRICAS)].to_numpy('float32').T
+        d = diferencias_por_tarea(x, 'A', 'B').reindex(todas)[list(METRICAS)].to_numpy('float32').T
         diferencias.append(d)
         filas, fila_veredicto = evaluar(x, real, informe=len(diferencias) - 1, **etiquetas)
         veredictos.append(dict(fila_veredicto, prueba='A/A' if 'plantada' not in etiquetas else 'una métrica'))
@@ -180,20 +183,21 @@ def correr(df):
     filas = []
     for v in sorted(df.version.unique()):
         x = df[df.version == v]
-        for n in TAREAS:
-            for i in range(REPARTOS_AA):
+        for n in tareas:
+            for i in range(repartos_aa):
                 filas += informe(partir(submuestra(x, n)), nulo, diseno='A/A equilibrado',
                                  version=v, n_tareas=str(n or 'todas'), reparto=i)
-        filas += informe(partir(x, equilibrado=False), nulo, diseno='A/A por orden de corrida',
-                         version=v, n_tareas='todas', reparto=0)
+        if por_orden:
+            filas += informe(partir(x, equilibrado=False), nulo, diseno='A/A por orden de corrida',
+                             version=v, n_tareas='todas', reparto=0)
     aa = pd.DataFrame(filas)
 
     filas = []
     for m, tamano in EFECTOS:
         for v in sorted(df.version.unique()):
             x = df[df.version == v]
-            for n in TAREAS:
-                for i in range(REPARTOS_PLANTADOS):
+            for n in tareas:
+                for i in range(repartos_plantados):
                     y = partir(submuestra(x, n))
                     error = error_de_la_verdad(y) if m == 'exito' else 0.0
                     y, efecto = plantar(y, m, tamano)
@@ -207,8 +211,8 @@ def correr(df):
         for tamano in TAMANOS_OPUESTOS:
             for v in sorted(df.version.unique()):
                 x = df[df.version == v]
-                for n in TAREAS:
-                    for i in range(REPARTOS_PLANTADOS):
+                for n in tareas:
+                    for i in range(repartos_plantados):
                         y = partir(submuestra(x, n))
                         y, efecto_mejora = plantar(y, mejora, 1 / (1 + tamano) - 1)
                         y, efecto_empeora = plantar(y, empeora, tamano)
@@ -216,7 +220,7 @@ def correr(df):
                             y, dict(nulo, **{mejora: efecto_mejora, empeora: efecto_empeora}),
                             prueba='opuestos', plantada=f'{mejora} y {empeora}', tamano=tamano,
                             version=v, n_tareas=str(n or 'todas'), reparto=i))
-    return aa, plantados, np.stack(diferencias), tareas, pd.DataFrame(veredictos)
+    return aa, plantados, np.stack(diferencias), todas, pd.DataFrame(veredictos)
 
 
 def resumir_veredictos(veredictos):

@@ -6,6 +6,8 @@
 - Si la tarea trae un estado inicial propio (tareas/Txx/inicial/, por ejemplo un bug plantado), "la base" es la app
   con ese estado encima, y los tests propios de la app también tienen que pasar ahí: el agente arranca de una app
   cuyos tests están en verde.
+- Si la tarea trae soluciones a medias (tareas/Txx/a_medias/<nombre>/, implementaciones que parecen correctas y no lo
+  son), cada una falla por lo menos un test: así se sabe que los tests distinguen.
 
 Uso: python verificar.py [tarea ...]
 """
@@ -13,16 +15,17 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from evaluar import BANCO, TAREAS, evaluar
 
 
-def copiar_app(destino, tarea, con_solucion=False):
+def copiar_app(destino, tarea, solucion=None):
     """La app como la recibe el agente (la base, con el estado inicial de la tarea si trae uno) y, si se pide,
-    con la solución de referencia encima."""
+    con una solución encima: `solucion` es su carpeta dentro de la tarea."""
     shutil.copytree(BANCO / 'app', destino, ignore=shutil.ignore_patterns('__pycache__', '*.db'))
-    capas = [TAREAS / tarea / 'inicial'] + ([TAREAS / tarea / 'solucion'] if con_solucion else [])
+    capas = [TAREAS / tarea / 'inicial'] + ([TAREAS / tarea / solucion] if solucion else [])
     for capa in capas:
         if capa.exists():
             shutil.copytree(capa, destino, dirs_exist_ok=True, ignore=shutil.ignore_patterns('__pycache__'))
@@ -42,10 +45,15 @@ for tarea in tareas:
         inicio = copiar_app(Path(tmp) / 'base', tarea)
         base = evaluar(tarea, inicio)
         propios_inicio = tests_propios(inicio)
-        trabajo = copiar_app(Path(tmp) / 'solucion', tarea, con_solucion=True)
+        trabajo = copiar_app(Path(tmp) / 'solucion', tarea, solucion='solucion')
         solucion = evaluar(tarea, trabajo)
         propios = tests_propios(trabajo) and propios_inicio
-    ok = not base['exito'] and solucion['exito'] and propios
+        carpeta = TAREAS / tarea / 'a_medias'
+        nombres = sorted(m.name for m in carpeta.iterdir()) if carpeta.exists() else []
+        with ThreadPoolExecutor(4) as hilos:
+            a_medias = dict(zip(nombres, hilos.map(
+                lambda n: evaluar(tarea, copiar_app(Path(tmp) / n, tarea, solucion=f'a_medias/{n}')), nombres)))
+    ok = not base['exito'] and solucion['exito'] and propios and not any(m['exito'] for m in a_medias.values())
     bien &= ok
     print(f"{'ok   ' if ok else 'FALLA'} {tarea}: base {base['pasados']}/{base['tests']}, "
           f"solución {solucion['pasados']}/{solucion['tests']}, tests propios {'pasan' if propios else 'fallan'}")
@@ -53,4 +61,12 @@ for tarea in tareas:
         print('      pasan sobre la base:', base['pasaron'])
     if not solucion['exito']:
         print('      fallan con la solución:', solucion['fallidos'] or solucion.get('salida'))
+    for nombre, m in a_medias.items():
+        # Sin tests corridos, la solución a medias está rota y no demuestra nada.
+        if not m['tests']:
+            print(f"      a medias {nombre}: no corrió ningún test", m.get('salida'))
+            bien = False
+        else:
+            print(f"      a medias {nombre}: {m['pasados']}/{m['tests']}, "
+                  + (f"fallan {m['fallidos']}" if m['fallidos'] else 'NO FALLA NINGÚN TEST'))
 sys.exit(0 if bien else 1)

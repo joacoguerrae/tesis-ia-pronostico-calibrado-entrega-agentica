@@ -50,3 +50,11 @@ En la comparación `a-vs-b-haiku` (Sonnet 5.5 contra Haiku 5.5), las 80 corridas
 Para que una tarea arranque de una app distinta de la base, el corredor y `verificar.py` aplican `tareas/Txx/inicial/` encima de `app/`.
 
 Falta la prueba ciega de estas tres tareas y medir su dificultad con `experimentos/calibracion-t09-t11.json` (5 corridas de A por tarea).
+
+## Versiones C, D y E (26/12/2026)
+
+Se agregaron tres versiones, cada una con un cambio respecto de A: C usa esfuerzo de razonamiento alto, D pide escribir los tests antes de implementar y E no tiene permiso para ejecutar Python.
+
+E cambia los permisos y también la plantilla. Con la básica, el pedido le diría al agente que corra Python aunque lo tiene negado. En la corrida de humo del 12/11, un agente al que le negaron un comando entendió que tenía prohibida toda la terminal, así que se mediría esa confusión y no el efecto de quitar la herramienta. `plantillas/sin-python.md` no pide correr la suite ni terminar con los tests en verde, porque el agente no puede comprobarlo. Falta confirmar esta decisión con el equipo.
+
+Se probaron con `experimentos/prueba-versiones.json` y el Claude Code falso: cada corrida recibió la bandera de esfuerzo, los permisos y el prompt de su versión. La versión fijada de Claude Code, la 2.1.312, acepta `--effort high`. Todavía no se corrieron con el agente real.

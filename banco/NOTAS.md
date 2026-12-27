@@ -73,4 +73,31 @@ Comprobaciones, sin el agente real:
 
 La prueba ciega la hizo Claude Opus 5.6, una corrida por tarea, con la app y el pedido en una carpeta aparte. Los agentes declararon no haber leído nada más. Al arrancar vieron los títulos de los commits del repo, que no dicen nada de las soluciones. Muestra que los pedidos alcanzan. También es una señal de que las tareas pueden ser fáciles: las cuatro salieron al primer intento, en 1 a 2 minutos. No mide la dificultad para A, que usa otro modelo.
 
-Falta la calibración con A (`experimentos/calibracion-t12-t15.json`, 5 corridas por tarea). Esas corridas no entran en los experimentos finales.
+La calibración con A está en la entrada siguiente.
+
+## Calibración de T12 a T15 (27/12/2026)
+
+20 corridas de A (Sonnet 5.5, Claude Code 2.1.312), 5 por tarea. Pasaron todas:
+
+| Tarea | Éxitos | Costo mediano (USD) | Duración mediana (s) | Turnos, mediana | Coef. de variación del costo |
+|---|---|---|---|---|---|
+| T12 | 5 de 5 | 0,172 | 72,5 | 14 | 11 % |
+| T13 | 5 de 5 | 0,122 | 52,6 | 13 | 9 % |
+| T14 | 5 de 5 | 0,164 | 74,2 | 18 | 8 % |
+| T15 | 5 de 5 | 0,194 | 70,8 | 24 | 5 % |
+
+Costo total: 3,29 dólares, según la estimación de Claude Code. Ninguna corrida tocó el banco ni terminó con error.
+
+**Regla de decisión, cambiada el 27/12/2026 a las 9:32.** Las tareas con 4 o 5 éxitos quedan como están; con 2 o 3 quedan, anotando que agregan ruido a la guarda; con 0 o 1 se hacen más fáciles. La regla anterior dejaba las de 1 a 4 éxitos y hacía más difíciles las de 5. El motivo es que el éxito es una métrica de guarda: A tiene que tener lugar para bajar, y las tareas que resuelve a medias dejan la guarda en "incierto". El cambio se decidió con la calibración en marcha: ya habían terminado al menos dos corridas, pero no se habían analizado. Con la regla anterior, las cuatro tareas se habrían hecho más difíciles.
+
+**Decisión:** las cuatro quedan como están. Son 15 tareas y A las resuelve siempre.
+
+**Qué implica.**
+
+- El éxito no distingue versiones en este banco hasta ahora: Haiku 5.5 también resolvió las 11 primeras. No sabemos si una versión peor falla T12 a T15, porque solo se corrieron con A.
+- Si las dos versiones resuelven todo, la guarda informa "sin variación", que no es lo mismo que equivalencia. Detecta caídas grandes, no chicas.
+- La comparación principal es la de eficiencia. El costo varía poco entre repeticiones de una misma tarea.
+
+**Permisos negados.** En las 20 corridas se negó al menos un comando. Casi todos escribían archivos desde la terminal (`cat > archivo`) o encadenaban varios comandos para leer los ejemplos de T14. Los agentes se recuperaron, pero esos intentos suman algo de costo y pueden pesar distinto en cada versión, sobre todo en E, que cambia los permisos.
+
+Estas corridas no entran en los experimentos finales.

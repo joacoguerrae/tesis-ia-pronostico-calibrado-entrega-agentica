@@ -38,7 +38,7 @@ Las pruebas que se hicieron con el banco y sus resultados están en [NOTAS.md](N
 | T14 | C2-L | Importar los socios de un sistema viejo, con el formato deducido de archivos de ejemplo | La codificación, los campos con saltos de línea, la línea del total, las fechas de dos cifras | 96 |
 | T15 | C2-L | Arreglar todas las apariciones de tres problemas de seguridad, a partir de un informe por muestreo (plantadas en `inicial/`) | Arreglar solo los casos del informe, filtrar palabras en vez de usar parámetros | 56 |
 
-T09 a T11 se armaron para que fallen más seguido: cada una prueba un tipo de dificultad distinto (diagnóstico, concurrencia y lógica de calendario). En la calibración, A y B las resolvieron siempre. T12 a T15 prueban otros cuatro tipos (optimización, una norma externa, inferir un formato y exhaustividad), y su dificultad con A todavía no está medida; ver NOTAS.md.
+T09 a T11 se armaron para que fallen más seguido: cada una prueba un tipo de dificultad distinto (diagnóstico, concurrencia y lógica de calendario). En la calibración, A y B las resolvieron siempre. T12 a T15 prueban otros cuatro tipos (optimización, una norma externa, inferir un formato y exhaustividad), y A también las resolvió siempre (20 de 20); ver NOTAS.md.
 
 La clase sigue la taxonomía de capabilities de Rootshift, nivel por tamaño. C1 es un solo flujo, C2 tiene reglas y estado propios, y C3 depende de un sistema externo que es la fuente de verdad. La clasificación es tentativa hasta tener el documento de la taxonomía. En T07 y T08, los tests reemplazan el sistema externo por un servidor falso en `127.0.0.1`.
 
@@ -89,5 +89,5 @@ El corredor usa solo la clave de `ANTHROPIC_API_KEY`. En modo `--bare`, Claude C
 
 ## Pendiente
 
-- Medir la dificultad de T12 a T15 con `experimentos/calibracion-t12-t15.json` y ajustar las que A resuelve siempre o nunca. Hasta ahora, las 11 primeras se resolvieron en todas las corridas, también con Haiku 5.5.
+- Definir los experimentos finales: repeticiones y resultado esperado de cada cambio. A resuelve las 15 tareas en todas las corridas, así que el éxito queda como métrica de guarda y la comparación principal es la de eficiencia.
 - Confirmar la clasificación con el documento de la taxonomía de Rootshift.

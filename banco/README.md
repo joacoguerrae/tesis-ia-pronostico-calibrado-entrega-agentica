@@ -42,6 +42,18 @@ T09 a T11 se armaron para que fallen más seguido: cada una prueba un tipo de di
 
 La clase sigue la taxonomía de capabilities de Rootshift, nivel por tamaño. C1 es un solo flujo, C2 tiene reglas y estado propios, y C3 depende de un sistema externo que es la fuente de verdad. La clasificación es tentativa hasta tener el documento de la taxonomía. En T07 y T08, los tests reemplazan el sistema externo por un servidor falso en `127.0.0.1`.
 
+## Versiones
+
+A es la referencia. Cada una de las otras cambia una sola cosa.
+
+| Versión | Qué cambia respecto de A | Campo |
+|---|---|---|
+| A | Nada: Sonnet 5.5, esfuerzo por defecto, plantilla básica | |
+| B | El modelo: Haiku 5.5 | `modelo` |
+| C | El esfuerzo de razonamiento: alto | `esfuerzo` |
+| D | El prompt: pide escribir los tests y verlos fallar antes de implementar | `plantilla` |
+| E | Las herramientas: sin permiso para ejecutar Python. La plantilla se ajusta para no pedirlo | `permitidas` y `plantilla` |
+
 ## Instalación
 
 ```

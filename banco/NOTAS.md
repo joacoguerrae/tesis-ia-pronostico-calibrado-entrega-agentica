@@ -50,3 +50,27 @@ En la comparación `a-vs-b-haiku` (Sonnet 5.5 contra Haiku 5.5), las 80 corridas
 Para que una tarea arranque de una app distinta de la base, el corredor y `verificar.py` aplican `tareas/Txx/inicial/` encima de `app/`.
 
 Falta la prueba ciega de estas tres tareas y medir su dificultad con `experimentos/calibracion-t09-t11.json` (5 corridas de A por tarea).
+
+## Tareas T12 a T15 (26/12/2026)
+
+En la calibración de T09 a T11, A y B pasaron las 30 corridas. Con las del piloto y las de `a-vs-b-haiku`, ninguna de las 11 tareas distingue versiones por el éxito. Las cuatro nuevas prueban tipos de dificultad que el banco no tenía, en los que el agente puede creer que terminó sin haber terminado:
+
+- **T12, optimización.** Hay que cubrir la mayor cantidad posible de clases. Los tests calculan el máximo por su cuenta y lo comparan, en casos armados a mano y en 30 al azar.
+- **T13, norma externa.** El archivo tiene que cumplir la RFC 5545 y el pedido no repite sus detalles. Los tests traen un lector estricto que solo exige lo obligatorio.
+- **T14, inferir el formato.** El pedido no describe el formato de los archivos: está en tres ejemplos con su resultado. `particularidades.md` dice dónde aparece cada cosa que se prueba.
+- **T15, exhaustividad.** Hay 11 problemas de seguridad plantados y el informe cuenta 3. `hallazgos.md` los lista. El módulo de recepción quedó en unas 250 líneas, más otras 150 en `db.py`.
+
+Comprobaciones, sin el agente real:
+
+| Tarea | Tests | Referencia, 20 evaluaciones | Soluciones a medias (tests que pasan) | Prueba ciega |
+|---|---|---|---|---|
+| T12 | 71 | 20 | `voraz-por-inicio` 64, `voraz-menos-candidatos` 69, `semana-en-utc` 57 | pasa 71 |
+| T13 | 47 | 20 | `pliegue-por-caracteres` 30, `sin-escapar` 39, `solo-lf` 4 | pasa 47 |
+| T14 | 96 | 20 | `solo-utf8` 84, `partir-por-punto-y-coma` 49, `total-como-socio` 15 | pasa 96 |
+| T15 | 56 | 20 | `solo-lo-informado` 28, `lista-negra` 40, `orden-sin-lista-de-columnas` 50 | pasa 56 |
+
+`verificar.py` pasa en las 15 tareas. El corredor también funciona con las cuatro nuevas y el Claude Code falso (`experimentos/prueba-t12-t15.json`).
+
+La prueba ciega la hizo Claude Opus 5.6, una corrida por tarea, con la app y el pedido en una carpeta aparte. Los agentes declararon no haber leído nada más. Al arrancar vieron los títulos de los commits del repo, que no dicen nada de las soluciones. Muestra que los pedidos alcanzan. También es una señal de que las tareas pueden ser fáciles: las cuatro salieron al primer intento, en 1 a 2 minutos. No mide la dificultad para A, que usa otro modelo.
+
+Falta la calibración con A (`experimentos/calibracion-t12-t15.json`, 5 corridas por tarea). Esas corridas no entran en los experimentos finales.

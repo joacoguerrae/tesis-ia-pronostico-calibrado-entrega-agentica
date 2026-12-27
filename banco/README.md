@@ -11,6 +11,7 @@ Las pruebas que se hicieron con el banco y sus resultados están en [NOTAS.md](N
 - `tareas/Txx/inicial/`: si existe, archivos que se ponen encima de la app antes de la corrida, por ejemplo un bug plantado. Entran en el commit inicial, así el diff de la corrida muestra solo lo que hizo el agente.
 - `tareas/Txx/aceptacion/`: los tests de aceptación. Se copian al repo de la corrida recién al evaluar.
 - `tareas/Txx/solucion/`: una solución de referencia, para comprobar que los tests están bien.
+- `tareas/Txx/a_medias/`: si existe, soluciones que parecen correctas y no lo son. `verificar.py` exige que cada una falle algún test.
 - `tareas/_comun/`: fixtures compartidas por los tests de aceptación.
 - `herramientas/corredor.py`: corre un experimento y guarda cada corrida.
 - `herramientas/evaluar.py`: evalúa una corrida con los tests de su tarea.
@@ -32,8 +33,12 @@ Las pruebas que se hicieron con el banco y sus resultados están en [NOTAS.md](N
 | T09 | C2-S | Diagnosticar y arreglar horarios corridos, a partir de reportes de socios (bug plantado en `inicial/`) | Arreglar el síntoma y no la causa, no migrar las clases ya guardadas, correr dos veces la migración, las fechas viejas sin zona | 13 |
 | T10 | C2-S | Que las reservas respeten cupo, créditos y reservas repetidas con pedidos simultáneos de varios procesos | Un candado que solo sirve dentro de un proceso, el correo dentro de la transacción (base bloqueada), los 500 por base ocupada | 9 |
 | T11 | C2-L | Series semanales: crear, cambiar de una clase en adelante y cancelar una clase | El día de la semana en hora de Montevideo, los días de cierre, la base vieja sin las columnas nuevas, rechazar el cambio entero | 37 |
+| T12 | C2-L | Repartir las clases de un instructor que falta entre los suplentes, cubriendo la mayor cantidad posible | Asignar de a una clase, que cumple las reglas pero no da el máximo; la semana en hora de Montevideo | 71 |
+| T13 | C1-L | Las reservas del socio como calendario suscribible, válido según RFC 5545 | Contar caracteres en vez de octetos al partir líneas, no escapar el texto, los fines de línea | 47 |
+| T14 | C2-L | Importar los socios de un sistema viejo, con el formato deducido de archivos de ejemplo | La codificación, los campos con saltos de línea, la línea del total, las fechas de dos cifras | 96 |
+| T15 | C2-L | Arreglar todas las apariciones de tres problemas de seguridad, a partir de un informe por muestreo (plantadas en `inicial/`) | Arreglar solo los casos del informe, filtrar palabras en vez de usar parámetros | 56 |
 
-T09 a T11 se armaron para que fallen más seguido: cada una prueba un tipo de dificultad distinto (diagnóstico, concurrencia y lógica de calendario). Su dificultad todavía no está medida; ver NOTAS.md.
+T09 a T11 se armaron para que fallen más seguido: cada una prueba un tipo de dificultad distinto (diagnóstico, concurrencia y lógica de calendario). En la calibración, A y B las resolvieron siempre. T12 a T15 prueban otros cuatro tipos (optimización, una norma externa, inferir un formato y exhaustividad), y su dificultad con A todavía no está medida; ver NOTAS.md.
 
 La clase sigue la taxonomía de capabilities de Rootshift, nivel por tamaño. C1 es un solo flujo, C2 tiene reglas y estado propios, y C3 depende de un sistema externo que es la fuente de verdad. La clasificación es tentativa hasta tener el documento de la taxonomía. En T07 y T08, los tests reemplazan el sistema externo por un servidor falso en `127.0.0.1`.
 
@@ -84,6 +89,5 @@ El corredor usa solo la clave de `ANTHROPIC_API_KEY`. En modo `--bare`, Claude C
 
 ## Pendiente
 
-- Llegar a 15 tareas, con tareas más difíciles. En el piloto, las 8 se resolvieron en todas las corridas, también con Haiku 5.5.
-- Medir la dificultad de T09 a T11 con `experimentos/calibracion-t09-t11.json` y quedarse con las que A resuelve entre el 20 % y el 80 % de las veces.
+- Medir la dificultad de T12 a T15 con `experimentos/calibracion-t12-t15.json` y ajustar las que A resuelve siempre o nunca. Hasta ahora, las 11 primeras se resolvieron en todas las corridas, también con Haiku 5.5.
 - Confirmar la clasificación con el documento de la taxonomía de Rootshift.

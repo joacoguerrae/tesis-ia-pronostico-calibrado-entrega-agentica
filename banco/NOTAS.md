@@ -109,3 +109,56 @@ Costo total: 3,29 dólares, según la estimación de Claude Code. Ninguna corrid
 **Permisos negados.** En las 20 corridas se negó al menos un comando. Casi todos escribían archivos desde la terminal (`cat > archivo`) o encadenaban varios comandos para leer los ejemplos de T14. Los agentes se recuperaron, pero esos intentos suman algo de costo y pueden pesar distinto en cada versión, sobre todo en E, que cambia los permisos.
 
 Estas corridas no entran en los experimentos finales.
+
+## Límite de tiempo al evaluar y orden de las disciplinas en T12 (27/12/2026)
+
+Dos cambios hechos con la exploración de F, G y H a medio correr (`experimentos/exploracion-f-g-h.json`, 9 de 12 corridas), después de ver sus resultados.
+
+**`evaluar.py`.** Si los tests de aceptación no terminan en 600 segundos, la solución cuenta como fallida, con 0 tests y el motivo en `salida`. El límite ya existía, pero al superarlo se cortaba el corredor entero. Pasó con T12-H-01: su reparto de suplencias prueba todas las combinaciones. Los 0 tests no son una medida de cuánto resolvió: con cada test por separado y 20 segundos de tope, 37 pasan, 8 fallan y 26 no terminan.
+
+**Test de T12.** `test_registra_reemplaza_y_devuelve_un_instructor` exigía que las disciplinas volvieran en el orden en que se mandaron, y el pedido no lo dice. Ahora acepta cualquier orden. La calibración de A sigue valiendo, porque pasó la versión más estricta. `verificar.py` pasa en las 15 tareas.
+
+**Corridas afectadas.** Las dos llevan una nota en sus archivos:
+
+- T12-G-01 se reevaluó a partir de `cambios.patch`: pasó de 70 a 71 de 71.
+- T12-H-01 no se repitió, para no volver a sortear una corrida que salió mal. Se evaluó sobre una copia del repo que dejó el agente. `corrida.json` se reconstruyó con los archivos guardados: la duración es una estimación, y no quedaron registrados `fin` ni `codigo_salida`.
+
+## Exploración de F, G y H (27/12/2026)
+
+12 corridas en T12 a T15, una por tarea y versión: F es Sonnet 5.5 con esfuerzo bajo, G es Haiku 5.5 con esfuerzo bajo y H es Haiku 4.5. Costaron 3,12 dólares. Todas terminaron solas y ninguna tocó el banco. Cada celda dice tests pasados, costo en dólares y duración en segundos:
+
+| Tarea | A, mediana de 5 | F | G | H |
+|---|---|---|---|---|
+| T12 | 71/71; 0,172; 73 | 71/71; 0,188; 77 | 71/71; 0,024; 134 | falla, los tests no terminan; 0,575; 407 (estimada) |
+| T13 | 47/47; 0,122; 53 | 47/47; 0,120; 52 | 47/47; 0,016; 96 | falla, 4/47; 0,611; 416 |
+| T14 | 96/96; 0,164; 74 | 96/96; 0,152; 63 | 96/96; 0,021; 116 | falla, 71/96; 0,804; 658 |
+| T15 | 56/56; 0,194; 71 | 56/56; 0,178; 62 | 56/56; 0,020; 102 | falla, 55/56; 0,411; 230 |
+| Costo respecto de A (media geométrica) | | 0,98 | 0,12 | 3,6 |
+| Duración respecto de A (media geométrica) | | 0,94 | 1,7 | 6,0 |
+
+- **F casi no se distingue de A.** En costo, tres de las cuatro corridas caen dentro del rango de las cinco de A, y la de T14 queda apenas por debajo.
+- **G resuelve todo, mucho más barata y más lenta.** Se repite en las cuatro tareas.
+- **H falla las cuatro.** Es la primera versión que baja el éxito. En las cuatro el agente cerró dando la tarea por resuelta. En T14 dijo que cumplía todo sin haber podido correr los tests.
+- **T15-H-01** arregló 10 de los 11 problemas plantados. Le faltó el 6: el mensaje de otro socio se puede leer pasando por una consulta propia. Su test prueba solo el camino por la consulta ajena.
+
+Es una corrida por tarea, así que sirve para elegir versiones y no para estimar tasas. H se eligió como candidata después de ver que falla: los experimentos finales necesitan corridas nuevas, y hay que contarlo así.
+
+## H en T01 a T11 (27/12/2026)
+
+11 corridas de H (Haiku 4.5), una por tarea, con `experimentos/exploracion-h-t01-t11.json`. Costaron 4,28 dólares. Todas terminaron solas y ninguna tocó el banco. Respecto de la mediana de A, H costó 3,0 veces más y tardó 5,9 veces más (medias geométricas).
+
+Pasó T01, T02, T03, T04, T08 y T10. La evaluación original marcó cinco fallas. Se reprodujeron en copias para ver si el error era de H o de los tests:
+
+| Tarea | Tests | Causa | ¿Falla real? |
+|---|---|---|---|
+| T05 | 10/11 | Manda el recordatorio a una clase que empieza en ese mismo instante. La regla 2 dice "después de la hora actual" | sí |
+| T06 | 13/16 | Si saltea a un socio sin créditos, el lugar no pasa al siguiente (regla 11) | sí |
+| T07 | 15/16 | El webhook no le guarda el pago a la compra que había quedado sin pago (regla 7) | sí |
+| T09 | 9/13, corregido a 13/13 | El test armaba mal la base vieja | **no, error del banco** |
+| T11 | 36/37 | No agrega las columnas nuevas a la base de producción y `GET /clases` da error | sí |
+
+**T06.** Los otros dos tests que caen se deben a que dos socios anotados con la misma hora comparten la posición. Los tests usan un reloj fijo, y la app guarda la hora sin fracciones de segundo, así que en la práctica pasa si se anotan en el mismo segundo.
+
+**T09.** `base_vieja` creaba la base con `db.inicializar()` del código nuevo y después cargaba las clases viejas. La migración de H corre una sola vez, así que se gastaba con la tabla vacía. En producción la base ya existe cuando arranca la versión nueva: probada así, la solución de H migra bien. Ahora el test arma la base con el esquema viejo, sin usar el código de la solución. El cambio se hizo después de ver el resultado de H. Con el test corregido pasan 13 de 13 H, la solución de referencia y las 10 corridas de calibración de A y B. La app sin arreglar y la solución de H sin su migración fallan. T09-H-01 se reevaluó desde `cambios.patch` y lleva una nota con el resultado original.
+
+**En las 15 tareas, H tiene 8 fallas reales:** T05, T06, T07 y T11 a T15. Es una corrida por tarea, así que no dice si falla siempre en esas ocho.

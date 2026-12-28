@@ -50,8 +50,10 @@ def nuevo_socio():
 
 def test_registra_reemplaza_y_devuelve_un_instructor(cliente):
     sofia = {'nombre': 'Sofía', 'disciplinas': ['Yoga', 'Pilates'], 'max_clases_semana': 12}
-    assert registrar(cliente, 'Sofía', ['Yoga', 'Pilates'], 12) == sofia
-    assert cliente.get('/admin/instructores/Sofía', headers=ADMIN).json() == sofia
+    # El pedido no dice en qué orden se devuelven las disciplinas: vale cualquiera.
+    for datos in (registrar(cliente, 'Sofía', ['Yoga', 'Pilates'], 12),
+                  cliente.get('/admin/instructores/Sofía', headers=ADMIN).json()):
+        assert dict(datos, disciplinas=sorted(datos['disciplinas'])) == dict(sofia, disciplinas=['Pilates', 'Yoga'])
     registrar(cliente, 'Sofía', ['Yoga'], 5)
     assert cliente.get('/admin/instructores/Sofía', headers=ADMIN).json() == {
         'nombre': 'Sofía', 'disciplinas': ['Yoga'], 'max_clases_semana': 5}

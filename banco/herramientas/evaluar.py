@@ -1,6 +1,7 @@
 """Corre los tests de aceptación de una tarea sobre un directorio de trabajo.
 
 Los tests se copian recién al evaluar y se borran después, así el agente nunca los ve.
+Si no terminan en LIMITE_S segundos, la solución cuenta como fallida (0 tests) y `salida` dice por qué.
 
 Uso: python evaluar.py T01-cancelar-reserva /ruta/al/repo
 """
@@ -15,6 +16,7 @@ from pathlib import Path
 
 BANCO = Path(__file__).resolve().parent.parent
 TAREAS = BANCO / 'tareas'
+LIMITE_S = 600
 
 
 def evaluar(tarea, trabajo, python=sys.executable):
@@ -25,10 +27,15 @@ def evaluar(tarea, trabajo, python=sys.executable):
     shutil.copytree(TAREAS / tarea / 'aceptacion', destino, dirs_exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:
         informe = Path(tmp) / 'junit.xml'
-        proceso = subprocess.run(
-            [python, '-m', 'pytest', '_aceptacion', '-q', '-p', 'no:cacheprovider', f'--junitxml={informe}'],
-            cwd=trabajo, capture_output=True, text=True, timeout=600,
-            env=dict(os.environ, PYTHONDONTWRITEBYTECODE='1'))
+        try:
+            proceso = subprocess.run(
+                [python, '-m', 'pytest', '_aceptacion', '-q', '-p', 'no:cacheprovider', f'--junitxml={informe}'],
+                cwd=trabajo, capture_output=True, text=True, timeout=LIMITE_S,
+                env=dict(os.environ, PYTHONDONTWRITEBYTECODE='1'))
+        except subprocess.TimeoutExpired:
+            shutil.rmtree(destino, ignore_errors=True)
+            return dict(tarea=tarea, tests=0, pasados=0, exito=False, pasaron=[], fallidos=[],
+                        salida=f'Los tests de aceptación no terminaron en {LIMITE_S} segundos.')
         shutil.rmtree(destino)
         if not informe.exists():
             return dict(tarea=tarea, tests=0, pasados=0, exito=False, pasaron=[], fallidos=[],

@@ -38,6 +38,42 @@ def nombres(cliente):
     return [c['nombre'] for c in cliente.get('/clases').json()]
 
 
+# La base se arma sin usar el código de la solución: si no, una migración que corre una sola vez
+# se gastaría con la tabla vacía, antes de cargar las clases viejas.
+ESQUEMA_DE_HOY = """
+CREATE TABLE IF NOT EXISTS socios (
+    id INTEGER PRIMARY KEY,
+    nombre TEXT NOT NULL,
+    email TEXT NOT NULL UNIQUE,
+    plan TEXT NOT NULL,
+    creditos INTEGER NOT NULL,
+    token TEXT NOT NULL UNIQUE
+);
+CREATE TABLE IF NOT EXISTS clases (
+    id INTEGER PRIMARY KEY,
+    nombre TEXT NOT NULL,
+    instructor TEXT NOT NULL,
+    inicio TEXT NOT NULL,
+    duracion_min INTEGER NOT NULL,
+    cupo INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS reservas (
+    id INTEGER PRIMARY KEY,
+    socio_id INTEGER NOT NULL REFERENCES socios(id),
+    clase_id INTEGER NOT NULL REFERENCES clases(id),
+    estado TEXT NOT NULL,
+    creada TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS correos (
+    id INTEGER PRIMARY KEY,
+    para TEXT NOT NULL,
+    asunto TEXT NOT NULL,
+    cuerpo TEXT NOT NULL,
+    creado TEXT NOT NULL
+);
+"""
+
+
 @pytest.fixture
 def base_vieja(tmp_path, monkeypatch):
     """Una base de producción con clases cargadas antes de la versión nueva. Arranca la app sobre ella."""
@@ -48,9 +84,10 @@ def base_vieja(tmp_path, monkeypatch):
     def arrancar(filas, reservadas=()):
         """Carga las clases tal como están en la base y, antes de arrancar, le reserva a Ana las de `reservadas`
         (posiciones en `filas`)."""
-        db.inicializar()
-        socio = db.crear_socio('Ana Pérez', 'ana@example.com')
         con = sqlite3.connect(db.ruta())
+        con.executescript(ESQUEMA_DE_HOY)
+        socio = {'id': 1, 'token': 'token-de-ana'}
+        con.execute("INSERT INTO socios VALUES (1, 'Ana Pérez', 'ana@example.com', 'basico', 8, 'token-de-ana')")
         ids = []
         for nombre, inicio in filas:
             cur = con.execute('INSERT INTO clases (nombre, instructor, inicio, duracion_min, cupo) VALUES (?, ?, ?, ?, ?)',

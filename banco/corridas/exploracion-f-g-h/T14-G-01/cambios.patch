@@ -1,0 +1,310 @@
+diff --git a/pulso/db.py b/pulso/db.py
+index 59841ac..262e04e 100644
+--- a/pulso/db.py
++++ b/pulso/db.py
+@@ -12,7 +12,9 @@ CREATE TABLE IF NOT EXISTS socios (
+     email TEXT NOT NULL UNIQUE,
+     plan TEXT NOT NULL,
+     creditos INTEGER NOT NULL,
+-    token TEXT NOT NULL UNIQUE
++    token TEXT NOT NULL UNIQUE,
++    alta TEXT,
++    notas TEXT NOT NULL DEFAULT ''
+ );
+ CREATE TABLE IF NOT EXISTS clases (
+     id INTEGER PRIMARY KEY,
+@@ -58,6 +60,12 @@ def conexion():
+ def inicializar():
+     with conexion() as con:
+         con.executescript(ESQUEMA)
++        columnas = {f['name'] for f in con.execute('PRAGMA table_info(socios)')}
++        # Bases creadas antes de que los socios tuvieran alta y notas.
++        if 'alta' not in columnas:
++            con.execute('ALTER TABLE socios ADD COLUMN alta TEXT')
++        if 'notas' not in columnas:
++            con.execute("ALTER TABLE socios ADD COLUMN notas TEXT NOT NULL DEFAULT ''")
+ 
+ 
+ def a_texto(momento):
+@@ -94,6 +102,31 @@ def socio_por_token(token):
+     return _una('SELECT * FROM socios WHERE token = ?', (token,))
+ 
+ 
++def socios():
++    return _varias('SELECT id, nombre, email, plan, creditos, alta, notas FROM socios ORDER BY id')
++
++
++def aplicar_importacion(filas):
++    """Crea o actualiza los socios (en orden) en una sola transacción. Devuelve (creados, actualizados)."""
++    creados = actualizados = 0
++    with conexion() as con:
++        for f in filas:
++            existente = con.execute('SELECT * FROM socios WHERE lower(email) = ?', (f['email'],)).fetchone()
++            if existente is None:
++                con.execute('INSERT INTO socios (nombre, email, plan, creditos, token, alta, notas) '
++                            'VALUES (?, ?, ?, ?, ?, ?, ?)',
++                            (f['nombre'], f['email'], f['plan'], f['creditos'], secrets.token_hex(16),
++                             f['alta'], f['notas']))
++                creados += 1
++                continue
++            altas = [a for a in (existente['alta'], f['alta']) if a]
++            notas = f['notas'] or existente['notas']
++            con.execute('UPDATE socios SET plan = ?, creditos = creditos + ?, alta = ?, notas = ? WHERE id = ?',
++                        (f['plan'], f['creditos'], min(altas), notas, existente['id']))
++            actualizados += 1
++    return creados, actualizados
++
++
+ def crear_clase(nombre, instructor, inicio, duracion_min=60, cupo=20):
+     with conexion() as con:
+         cur = con.execute('INSERT INTO clases (nombre, instructor, inicio, duracion_min, cupo) VALUES (?, ?, ?, ?, ?)',
+diff --git a/pulso/importacion.py b/pulso/importacion.py
+new file mode 100644
+index 0000000..4613f97
+--- /dev/null
++++ b/pulso/importacion.py
+@@ -0,0 +1,123 @@
++"""Importación de socios desde los archivos de exportación del sistema viejo (uno por sede)."""
++import csv
++import io
++import re
++from datetime import date
++
++from pulso import db
++
++COLUMNAS = ('socio', 'correo', 'plan', 'cuponera', 'alta', 'notas')
++
++PLANES = {'mensual': 'basico', 'libre': 'libre', 'empresa': 'corporativo'}
++
++EMAIL = re.compile(r'^[^\s@]+@[^\s@]+\.[^\s@]+$')
++CREDITOS = re.compile(r'^([0-9]+)(?:[,.]0+)?$')
++ALTA_DMY = re.compile(r'^([0-9]{1,2})[/.-]([0-9]{1,2})[/.-]([0-9]{4}|[0-9]{2})$')
++ALTA_ISO = re.compile(r'^([0-9]{4})-([0-9]{2})-([0-9]{2})$')
++
++
++class ArchivoInvalido(Exception):
++    pass
++
++
++def _decodificar(datos):
++    for codificacion in ('utf-8-sig', 'cp1252'):
++        try:
++            return datos.decode(codificacion)
++        except UnicodeDecodeError:
++            pass
++    raise ArchivoInvalido('El archivo no está en UTF-8 ni en Windows-1252')
++
++
++def _nombre(crudo):
++    if ',' in crudo:
++        apellidos, nombres = crudo.split(',', 1)
++        return f'{nombres.strip().title()} {apellidos.strip().title()}'.strip()
++    return crudo.strip()
++
++
++def _creditos(crudo):
++    if crudo == '':
++        return 0
++    m = CREDITOS.match(crudo)
++    return int(m.group(1)) if m else None
++
++
++def _alta(crudo):
++    m = ALTA_ISO.match(crudo)
++    if m:
++        anio, mes, dia = (int(g) for g in m.groups())
++    else:
++        m = ALTA_DMY.match(crudo)
++        if not m:
++            return None
++        dia, mes, anio = (int(g) for g in m.groups())
++        if len(m.group(3)) == 2:
++            anio += 2000 if anio <= 30 else 1900
++    try:
++        return date(anio, mes, dia).isoformat()
++    except ValueError:
++        return None
++
++
++def _validar(campos):
++    """Devuelve (socio, motivo): el socio limpio, o None y el motivo del rechazo."""
++    nombre = _nombre(campos['socio'])
++    if not nombre:
++        return None, 'nombre_vacio'
++
++    email = campos['correo'].strip().lower()
++    if not EMAIL.match(email):
++        return None, 'email_invalido'
++
++    plan = PLANES.get(campos['plan'].strip().lower())
++    if plan is None:
++        return None, 'plan_desconocido'
++
++    creditos = _creditos(campos['cuponera'].strip())
++    if creditos is None:
++        return None, 'creditos_invalidos'
++
++    alta = _alta(campos['alta'].strip())
++    if alta is None:
++        return None, 'alta_invalida'
++
++    notas = campos['notas'].replace('\r\n', '\n').strip()
++    return {'nombre': nombre, 'email': email, 'plan': plan, 'creditos': creditos,
++            'alta': alta, 'notas': notas}, None
++
++
++def _es_total(fila):
++    no_vacias = [c for c in fila if c.strip()]
++    return fila[0].strip().upper() == 'TOTAL' and len(no_vacias) <= 2 and all(
++        c.strip().upper() == 'TOTAL' or c.strip().isdigit() for c in no_vacias)
++
++
++def importar(datos):
++    """Importa un archivo de socios. Devuelve creados, actualizados y los rechazados."""
++    lector = csv.reader(io.StringIO(_decodificar(datos), newline=''), delimiter=';')
++    filas = (f for f in lector)
++    encabezado = next((f for f in filas if any(c.strip() for c in f)), None)
++    if encabezado is None:
++        raise ArchivoInvalido('El archivo está vacío')
++    indices = {}
++    for i, nombre in enumerate(encabezado):
++        indices.setdefault(nombre.strip().lower(), i)
++    faltan = [c for c in COLUMNAS if c not in indices]
++    if faltan:
++        raise ArchivoInvalido(f'Faltan columnas: {", ".join(faltan)}')
++
++    socios, rechazados = [], []
++    for fila in filas:
++        if not any(c.strip() for c in fila) or _es_total(fila):
++            continue
++        n = len(socios) + len(rechazados) + 1
++        campos = {c: (fila[indices[c]] if indices[c] < len(fila) else '') for c in COLUMNAS}
++        socio, motivo = _validar(campos)
++        if socio is None:
++            rechazados.append({'fila': n, 'motivo': motivo})
++        else:
++            socios.append(socio)
++
++    creados, actualizados = db.aplicar_importacion(socios)
++    return {'creados': creados, 'actualizados': actualizados, 'rechazados': rechazados}
+diff --git a/pulso/main.py b/pulso/main.py
+index 039212d..3803d4b 100644
+--- a/pulso/main.py
++++ b/pulso/main.py
+@@ -1,9 +1,9 @@
+ import os
+ 
+-from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException
++from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Request
+ from pydantic import AwareDatetime, BaseModel, Field
+ 
+-from pulso import correo, db, reloj
++from pulso import correo, db, importacion, reloj
+ 
+ router = APIRouter()
+ 
+@@ -61,6 +61,19 @@ class NuevaReserva(BaseModel):
+     clase_id: int
+ 
+ 
++@router.get('/admin/socios', dependencies=[Depends(admin)])
++def listar_socios():
++    return db.socios()
++
++
++@router.post('/admin/importaciones/socios', dependencies=[Depends(admin)])
++async def importar_socios(request: Request):
++    try:
++        return importacion.importar(await request.body())
++    except importacion.ArchivoInvalido as error:
++        raise HTTPException(422, str(error))
++
++
+ @router.post('/reservas', status_code=201)
+ def reservar(datos: NuevaReserva, socio=Depends(socio_actual)):
+     clase = db.clase(datos.clase_id)
+diff --git a/tests/test_importacion.py b/tests/test_importacion.py
+new file mode 100644
+index 0000000..ac8414b
+--- /dev/null
++++ b/tests/test_importacion.py
+@@ -0,0 +1,79 @@
++import json
++from pathlib import Path
++
++from pulso import db
++
++ADMIN = {'X-Admin-Key': 'clave-admin'}
++EJEMPLOS = Path(__file__).resolve().parent.parent / 'datos' / 'ejemplos'
++URL = '/admin/importaciones/socios'
++
++
++def importar(cliente, nombre_archivo):
++    return cliente.post(URL, content=(EJEMPLOS / nombre_archivo).read_bytes(), headers=ADMIN)
++
++
++def test_tres_sedes_quedan_como_esperado(cliente):
++    esperado = json.loads((EJEMPLOS / 'esperado.json').read_text(encoding='utf-8'))
++    for archivo in ('centro.csv', 'cordon.csv', 'malvin.csv'):
++        respuesta = importar(cliente, archivo)
++        assert respuesta.status_code == 200, respuesta.text
++        assert respuesta.json() == esperado['respuestas'][archivo]
++    socios = cliente.get('/admin/socios', headers=ADMIN).json()
++    assert socios == esperado['socios']
++
++
++def test_sin_clave_de_admin_es_401(cliente):
++    respuesta = cliente.post(URL, content=b'Socio;Correo;Plan;Cuponera;Alta;Notas\n')
++    assert respuesta.status_code == 401
++    assert cliente.get('/admin/socios').status_code == 401
++
++
++def test_falta_columna_obligatoria_es_422_y_no_importa_nada(cliente):
++    archivo = 'Socio;Correo;Plan;Alta;Notas\nAna Pérez;ana@example.com;MENSUAL;01/02/2024;\n'
++    respuesta = cliente.post(URL, content=archivo.encode('utf-8'), headers=ADMIN)
++    assert respuesta.status_code == 422
++    assert cliente.get('/admin/socios', headers=ADMIN).json() == []
++
++
++def test_email_se_compara_sin_mayusculas_y_se_guarda_en_minusculas(cliente):
++    db.crear_socio('Ana Pérez', 'ana@example.com', plan='basico', creditos=2)
++    archivo = 'Socio;Correo;Plan;Cuponera;Alta;Notas\nPérez, Ana;ANA@Example.COM;LIBRE;3;2024-01-01;\n'
++    respuesta = cliente.post(URL, content=archivo.encode('utf-8'), headers=ADMIN)
++    assert respuesta.json() == {'creados': 0, 'actualizados': 1, 'rechazados': []}
++    socio = cliente.get('/admin/socios', headers=ADMIN).json()[0]
++    assert socio['creditos'] == 5 and socio['plan'] == 'libre' and socio['alta'] == '2024-01-01'
++    assert socio['nombre'] == 'Ana Pérez'
++
++
++def test_rechazados_numeran_socios_y_toman_el_primer_motivo(cliente):
++    archivo = ('Socio;Correo;Plan;Cuponera;Alta;Notas\n'
++               ';;;;;\n'
++               ' ;x@example.com;PREMIUM;-1;31/2/24;\n'
++               'Bea;bea@example.com;LIBRE;2;1/1/2020;\n')
++    respuesta = cliente.post(URL, content=archivo.encode('utf-8'), headers=ADMIN)
++    assert respuesta.json() == {
++        'creados': 1,
++        'actualizados': 0,
++        'rechazados': [{'fila': 1, 'motivo': 'nombre_vacio'}],
++    }
++
++
++def test_cuponera_vacia_son_cero_creditos(cliente):
++    archivo = 'Socio;Correo;Plan;Cuponera;Alta;Notas\nBea;bea@example.com;LIBRE;;1/1/2020;\n'
++    cliente.post(URL, content=archivo.encode('utf-8'), headers=ADMIN)
++    assert cliente.get('/admin/socios', headers=ADMIN).json()[0]['creditos'] == 0
++
++
++def test_migracion_agrega_columnas_a_base_vieja(tmp_path, monkeypatch):
++    import sqlite3
++    ruta = tmp_path / 'vieja.db'
++    monkeypatch.setenv('PULSO_DB', str(ruta))
++    con = sqlite3.connect(ruta)
++    con.execute('CREATE TABLE socios (id INTEGER PRIMARY KEY, nombre TEXT NOT NULL, email TEXT NOT NULL UNIQUE, '
++                'plan TEXT NOT NULL, creditos INTEGER NOT NULL, token TEXT NOT NULL UNIQUE)')
++    con.execute("INSERT INTO socios (nombre, email, plan, creditos, token) VALUES ('Ana', 'a@example.com', 'basico', 8, 't')")
++    con.commit()
++    con.close()
++    db.inicializar()
++    assert db.socios() == [{'id': 1, 'nombre': 'Ana', 'email': 'a@example.com', 'plan': 'basico',
++                            'creditos': 8, 'alta': None, 'notas': ''}]

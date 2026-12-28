@@ -44,7 +44,7 @@ La clase sigue la taxonomía de capabilities de Rootshift, nivel por tamaño. C1
 
 ## Versiones
 
-A es la referencia. Cada una de las otras cambia una sola cosa.
+A es la referencia. Cada una de las otras cambia una sola cosa, salvo G y la plantilla de E.
 
 | Versión | Qué cambia respecto de A | Campo |
 |---|---|---|
@@ -53,6 +53,9 @@ A es la referencia. Cada una de las otras cambia una sola cosa.
 | C | El esfuerzo de razonamiento: alto | `esfuerzo` |
 | D | El prompt: pide escribir los tests y verlos fallar antes de implementar | `plantilla` |
 | E | Las herramientas: sin permiso para ejecutar Python. La plantilla se ajusta para no pedirlo | `permitidas` y `plantilla` |
+| F | El esfuerzo: bajo. Solo se usó en la exploración | `esfuerzo` |
+| G | El modelo y el esfuerzo: Haiku 5.5 con esfuerzo bajo. Solo se usó en la exploración | `modelo` y `esfuerzo` |
+| H | El modelo: Haiku 4.5. Es la única que falla tareas | `modelo` |
 
 ## Instalación
 
@@ -101,5 +104,5 @@ El corredor usa solo la clave de `ANTHROPIC_API_KEY`. En modo `--bare`, Claude C
 
 ## Pendiente
 
-- Definir los experimentos finales: repeticiones y resultado esperado de cada cambio. A resuelve las 15 tareas en todas las corridas, así que el éxito queda como métrica de guarda y la comparación principal es la de eficiencia.
+- Correr el experimento final. El plan está en `PLAN-FINAL.md`.
 - Confirmar la clasificación con el documento de la taxonomía de Rootshift.

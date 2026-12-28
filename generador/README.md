@@ -14,6 +14,8 @@ La validación usa los datos públicos de DeepSWE. Las corridas del banco propio
 | `claude_code.py` | Pasa las corridas del banco al formato común, con una tabla por llamada al modelo y otra por uso de herramienta. |
 | `rivales.py` | Diferencia de medias y tests de agentrial, los dos métodos contra los que se compara el generador, y la calificación de las plataformas (mejora, regresión, trade-off o empate), rival del veredicto. |
 | `aa_deepswe.py` | Comparaciones A/A y efectos plantados sobre DeepSWE, con el generador y los rivales. |
+| `division_deepswe.py` | Divide las configuraciones de DeepSWE en desarrollo y prueba, por modelo y proveedor. El sorteo se hace una sola vez y queda en `division_deepswe.json`. |
+| `aa_pocas_tareas.py` | Las mismas pruebas de `aa_deepswe.py` con 3 y 6 tareas por informe, solo con las configuraciones de desarrollo. |
 | `intervalos.py` | Intervalos del 95 % de cada medida de evaluación, contra los criterios del capítulo 4. |
 | `potencia.py` | Potencia del test y menor efecto detectable. |
 | `tamano.py` | Valida la fórmula de potencia y calcula cuántas tareas y corridas hacen falta. |
@@ -38,12 +40,15 @@ Los datos de DeepSWE no están en el repositorio: no tienen una licencia explíc
 
 ```
 python aa_deepswe.py   # unos 13 minutos
+PYTHONUTF8=1 python aa_pocas_tareas.py   # unos 28 minutos
 python tamano.py
 python intervalos.py
 python piloto.py ../banco/corridas/piloto-8-tareas
 python potencia_exito.py
 PYTHONUTF8=1 python aa_banco.py   # unos 2 minutos
 ```
+
+`division_deepswe.py` no hace falta correrlo: la división ya está en el repositorio y el script no la pisa.
 
 Para comparar los brazos de un experimento, con una subcarpeta por corrida:
 

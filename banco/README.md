@@ -34,14 +34,14 @@ Las pruebas que se hicieron con el banco y sus resultados están en [NOTAS.md](N
 | T09 | C2-S | Diagnosticar y arreglar horarios corridos, a partir de reportes de socios (bug plantado en `inicial/`) | Arreglar el síntoma y no la causa, no migrar las clases ya guardadas, correr dos veces la migración, las fechas viejas sin zona | 13 |
 | T10 | C2-S | Que las reservas respeten cupo, créditos y reservas repetidas con pedidos simultáneos de varios procesos | Un candado que solo sirve dentro de un proceso, el correo dentro de la transacción (base bloqueada), los 500 por base ocupada | 9 |
 | T11 | C2-L | Series semanales: crear, cambiar de una clase en adelante y cancelar una clase | El día de la semana en hora de Montevideo, los días de cierre, la base vieja sin las columnas nuevas, rechazar el cambio entero | 37 |
-| T12 | C2-L | Repartir las clases de un instructor que falta entre los suplentes, cubriendo la mayor cantidad posible | Asignar de a una clase, que cumple las reglas pero no da el máximo; la semana en hora de Montevideo | 71 |
-| T13 | C1-L | Las reservas del socio como calendario suscribible, válido según RFC 5545 | Contar caracteres en vez de octetos al partir líneas, no escapar el texto, los fines de línea | 47 |
-| T14 | C2-L | Importar los socios de un sistema viejo, con el formato deducido de archivos de ejemplo | La codificación, los campos con saltos de línea, la línea del total, las fechas de dos cifras | 96 |
+| T12 | C2-S | Repartir las clases de un instructor que falta entre los suplentes, cubriendo la mayor cantidad posible | Asignar de a una clase, que cumple las reglas pero no da el máximo; la semana en hora de Montevideo | 71 |
+| T13 | C1-S | Las reservas del socio como calendario suscribible, válido según RFC 5545 | Contar caracteres en vez de octetos al partir líneas, no escapar el texto, los fines de línea | 47 |
+| T14 | C2-S | Importar los socios de un sistema viejo, con el formato deducido de archivos de ejemplo | La codificación, los campos con saltos de línea, la línea del total, las fechas de dos cifras | 96 |
 | T15 | C2-L | Arreglar todas las apariciones de tres problemas de seguridad, a partir de un informe por muestreo (plantadas en `inicial/`) | Arreglar solo los casos del informe, filtrar palabras en vez de usar parámetros | 56 |
 
 T09 a T11 se armaron para que fallen más seguido: cada una prueba un tipo de dificultad distinto (diagnóstico, concurrencia y lógica de calendario). En la calibración, A y B las resolvieron siempre. T12 a T15 prueban otros cuatro tipos (optimización, una norma externa, inferir un formato y exhaustividad), y A también las resolvió siempre (20 de 20); ver NOTAS.md.
 
-La clase sigue la taxonomía de capabilities de Rootshift, nivel por tamaño. C1 es un solo flujo, C2 tiene reglas y estado propios, y C3 depende de un sistema externo que es la fuente de verdad. La clasificación es tentativa hasta tener el documento de la taxonomía. En T07 y T08, los tests reemplazan el sistema externo por un servidor falso en `127.0.0.1`.
+La clase sigue la taxonomía de capabilities de Rootshift, nivel por tamaño. C1 es un solo flujo, C2 tiene reglas y estado propios, y C3 depende de un sistema externo que es la fuente de verdad. El tamaño, S o L, cuenta acciones, roles y superficies, no el esfuerzo. La clasificación se revisó el 29/12/2026 con las reglas de la versión 3 de la taxonomía, que explicó el bot de Rootstrap: T12, T13 y T14 pasaron de L a S, y ningún nivel cambió. T06 y T07 quedan en L porque tienen acciones del socio y de administración, y T07 suma la conciliación con la pasarela. T09 y T15 no son capabilities sino arreglos: llevan la clase de lo que corrigen, como adaptación nuestra. La clase describe el banco y no se usa en ningún cálculo. En T07 y T08, los tests reemplazan el sistema externo por un servidor falso en `127.0.0.1`.
 
 ## Versiones
 
@@ -106,4 +106,4 @@ El corredor usa solo la clave de `ANTHROPIC_API_KEY`. En modo `--bare`, Claude C
 ## Pendiente
 
 - Correr el A/A del banco. El plan está en `PLAN-AA.md`.
-- Confirmar la clasificación con el documento de la taxonomía de Rootshift.
+- Confirmar con Rootstrap cómo citar el documento de la taxonomía.

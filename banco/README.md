@@ -104,5 +104,5 @@ El corredor usa solo la clave de `ANTHROPIC_API_KEY`. En modo `--bare`, Claude C
 
 ## Pendiente
 
-- Correr el experimento final. El plan está en `PLAN-FINAL.md`.
+- Correr el A/A del banco. El plan está en `PLAN-AA.md`.
 - Confirmar la clasificación con el documento de la taxonomía de Rootshift.

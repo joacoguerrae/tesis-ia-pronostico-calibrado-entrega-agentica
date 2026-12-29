@@ -16,6 +16,7 @@ Las pruebas que se hicieron con el banco y sus resultados están en [NOTAS.md](N
 - `herramientas/corredor.py`: corre un experimento y guarda cada corrida.
 - `herramientas/evaluar.py`: evalúa una corrida con los tests de su tarea.
 - `herramientas/verificar.py`: comprueba que cada tarea falla sobre la app base y pasa con su solución.
+- `herramientas/revisar.py`: muestra el avance de un experimento sin mostrar resultados. Lista las corridas para repetir y las que mencionan la carpeta de las tareas.
 - `experimentos/`, `versiones/` y `plantillas/`: qué se corre, con qué configuración del agente y con qué texto alrededor del pedido.
 
 ## Tareas

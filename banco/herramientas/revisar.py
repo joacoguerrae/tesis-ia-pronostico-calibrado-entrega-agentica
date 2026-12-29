@@ -4,13 +4,19 @@ así se puede usar con el experimento en marcha sin ver los resultados.
 Es de infraestructura una corrida sin ninguna llamada al modelo, o que terminó con un error que no es un tope. Las
 que se cortaron por un tope (tiempo, turnos o presupuesto) valen y se listan aparte.
 
+También lista las corridas en las que el agente menciona la carpeta de las tareas, donde están los tests. El control
+del corredor (`toco_banco`) no reconoce en Windows las rutas con barra invertida; este admite las dos barras. Una
+corrida listada hay que mirarla a mano: mencionar la carpeta no prueba que el agente haya leído los tests.
+
 Uso: python revisar.py corridas/final
 """
 import json
+import re
 import sys
 from pathlib import Path
 
 TOPES = ('error_max_turns', 'error_max_budget_usd')
+TAREAS = re.compile(r'banco/tareas|/tareas/T\d\d', re.IGNORECASE)
 
 
 def leer_lineas(ruta):
@@ -43,6 +49,17 @@ def revisar(d):
     return 'ok', ''
 
 
+def menciona_tareas(d):
+    """Si en la salida o en la telemetría de la corrida aparece la carpeta de las tareas del banco."""
+    for archivo in ('stream.jsonl', 'otel.jsonl'):
+        if (d / archivo).exists():
+            texto = (d / archivo).read_text(encoding='utf-8', errors='replace')
+            # En el JSON, cada barra invertida viene escapada una o más veces.
+            if TAREAS.search(re.sub(r'\\+', '/', texto)):
+                return True
+    return False
+
+
 if __name__ == '__main__':
     carpeta = Path(sys.argv[1])
     plan = json.loads((carpeta / 'plan.json').read_text(encoding='utf-8'))['plan']
@@ -54,3 +71,7 @@ if __name__ == '__main__':
         print(f'{titulo}: {len(malas)}')
         for i, motivo in malas.items():
             print(f'  {i}: {motivo}')
+    tocaron = [i for i in hechas if menciona_tareas(carpeta / i)]
+    print(f'Mencionan la carpeta de las tareas (para mirar a mano): {len(tocaron)}')
+    for i in tocaron:
+        print(f'  {i}')

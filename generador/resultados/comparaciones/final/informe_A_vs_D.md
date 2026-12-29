@@ -1,6 +1,6 @@
 # Comparación: A contra D
 
-Generado el 2026-12-29T10:54:06+00:00 con el generador en `d3f79db` a partir de `..\banco\corridas\final`.
+Generado el 2026-12-29T12:42:17+00:00 con el generador en `0fa9569` a partir de `..\banco\corridas\final`.
 
 - **A**: claude-sonnet-5-5/sin esfuerzo/basica
 - **D**: claude-sonnet-5-5/sin esfuerzo/tests-primero
@@ -202,4 +202,4 @@ Corridas de otros brazos, que no entran en esta comparación: B, C, E, H.
 
 ## Método
 
-T pareado por story, Benjamini-Hochberg entre las seis métricas, con alfa 0,05. IC 95 % para la diferencia; 90 % para equivalencia y no inferioridad. Márgenes de equivalencia: ±10 % en las métricas de eficiencia y ±5 puntos en el éxito. El veredicto de eficiencia combina costo, tokens, pasos y duración; el éxito se informa aparte, como guarda.
+T pareado por story, Benjamini-Hochberg entre las seis métricas, con alfa 0,05. IC 95 % para la diferencia; 90 % para equivalencia y no inferioridad. Márgenes de equivalencia: ±10 % en las métricas de eficiencia y ±5 puntos en el éxito. El veredicto de eficiencia combina costo, tokens, pasos y duración; el éxito se informa aparte, como guarda. Todos los facts son observaciones: describen lo que se midió en estas corridas y no explican la causa.

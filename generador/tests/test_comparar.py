@@ -544,3 +544,26 @@ def test_cada_fact_registra_su_estatus_epistemico(ab):
     assert len(facts) == 6
     assert {f['estatus_epistemico'] for f in facts} == {'observación'}
     assert 'Todos los facts son observaciones' in comparar.a_markdown(res)
+
+
+def test_cada_fact_cita_las_corridas_que_uso(ab):
+    """Trazabilidad: los identificadores citados son los de las corridas de entrada, ni más ni menos."""
+    corridas = _leer(ab)
+    for f in comparar.comparar(corridas, 'A', 'B')['facts']:
+        for brazo in ('A', 'B'):
+            assert f['run_ids'][brazo] == sorted(corridas.run_id[corridas.brazo == brazo])
+
+
+def test_los_informes_finales_citan_corridas_que_existen():
+    raiz = Path(__file__).parents[1]
+    informes = sorted((raiz / 'resultados' / 'comparaciones' / 'final').glob('*.json'))
+    assert len(informes) == 5
+    for archivo in informes:
+        informe = json.loads(archivo.read_text(encoding='utf-8'))
+        for f in informe['facts']:
+            for brazo, ids in f['run_ids'].items():
+                assert len(set(ids)) == 75
+                for i in ids:
+                    meta = json.loads((raiz.parent / 'banco' / 'corridas' / 'final' / i / 'corrida.json')
+                                      .read_text(encoding='utf-8'))
+                    assert (meta['id'], meta['version']) == (i, brazo)

@@ -327,6 +327,10 @@ def controles(usadas, a, b, campo_base=CAMPO_BASE):
 
 # --- Comparación ---------------------------------------------------------------------------------------
 
+# Todos los facts describen lo medido en las corridas. Ninguno interpreta por qué cambió algo.
+ESTATUS = 'observación'
+
+
 def _commit():
     try:
         raiz = Path(__file__).resolve().parent
@@ -406,6 +410,7 @@ def comparar(corridas, a, b, campo_base=CAMPO_BASE, carpeta=None):
         legible = (lambda v: None) if sin_variacion else (lambda v: _cambio(f, v))
         res['facts'].append(dict(
             metrica=f['metrica'], nombre=NOMBRE_METRICA[f['metrica']], tipo=f['tipo'], estado=f['estado'],
+            estatus_epistemico=ESTATUS,
             n_tareas=f['n_tareas'], efecto=f['efecto'], ic_inf=f['ic_inf'], ic_sup=f['ic_sup'],
             ic90_inf=f['ic90_inf'], ic90_sup=f['ic90_sup'], p=f['p'], q=f['q'],
             unidad='%' if f['tipo'] == 'log' else 'puntos', sin_variacion=sin_variacion,
@@ -512,7 +517,8 @@ def a_markdown(res):
           f"{p['test'][0].upper() + p['test'][1:]}, con alfa {_num(p['alfa'], 2, signo=False)}. "
           f"IC {p['ic']}. Márgenes de equivalencia: ±{p['margen_eficiencia_pct']} % en las métricas de "
           f"eficiencia y ±{p['margen_exito_puntos']} puntos en el éxito. El veredicto de eficiencia combina "
-          'costo, tokens, pasos y duración; el éxito se informa aparte, como guarda.', '']
+          'costo, tokens, pasos y duración; el éxito se informa aparte, como guarda. Todos los facts son '
+          'observaciones: describen lo que se midió en estas corridas y no explican la causa.', '']
     return '\n'.join(l)
 
 

@@ -536,3 +536,11 @@ def test_excluir_a_mano_gana_sobre_el_provenance(tmp_path):
     _smoke(tmp_path)
     fila = comparar.leer_corridas(tmp_path, excluir={'smoke': 'la saco yo'}).set_index('corrida').loc['smoke']
     assert fila.estado == 'excluida' and fila.motivo == 'la saco yo'
+
+
+def test_cada_fact_registra_su_estatus_epistemico(ab):
+    res = comparar.comparar(_leer(ab), 'A', 'B')
+    facts = json.loads(comparar.a_json(res))['facts']
+    assert len(facts) == 6
+    assert {f['estatus_epistemico'] for f in facts} == {'observación'}
+    assert 'Todos los facts son observaciones' in comparar.a_markdown(res)

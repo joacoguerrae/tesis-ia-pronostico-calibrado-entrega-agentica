@@ -1,0 +1,154 @@
+diff --git a/README.md b/README.md
+index 5e8695a..9aa8241 100644
+--- a/README.md
++++ b/README.md
+@@ -36,3 +36,4 @@ python -m pytest
+ | POST | `/reservas` | Reserva una clase: descuenta un crédito y manda el correo de confirmación. |
+ | GET | `/reservas` | Reservas del socio, ordenadas por el inicio de la clase. |
+ | GET | `/yo` | Datos del socio y créditos que le quedan. |
++| POST | `/socios` | Alta de socio sin autenticación (`nombre`, `email`, `plan`). Devuelve 201 con el token y manda el correo de bienvenida. 409 si el email ya existe, 422 si hay datos inválidos. |
+diff --git a/pulso/db.py b/pulso/db.py
+index 59841ac..817de5d 100644
+--- a/pulso/db.py
++++ b/pulso/db.py
+@@ -90,6 +90,10 @@ def socio(socio_id):
+     return _una('SELECT * FROM socios WHERE id = ?', (socio_id,))
+ 
+ 
++def socio_por_email(email):
++    return _una('SELECT * FROM socios WHERE email = ?', (email,))
++
++
+ def socio_por_token(token):
+     return _una('SELECT * FROM socios WHERE token = ?', (token,))
+ 
+diff --git a/pulso/main.py b/pulso/main.py
+index 039212d..dc5a65c 100644
+--- a/pulso/main.py
++++ b/pulso/main.py
+@@ -1,7 +1,9 @@
+ import os
++import sqlite3
++from typing import Literal
+ 
+ from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException
+-from pydantic import AwareDatetime, BaseModel, Field
++from pydantic import AwareDatetime, BaseModel, Field, field_validator
+ 
+ from pulso import correo, db, reloj
+ 
+@@ -92,6 +94,46 @@ def yo(socio=Depends(socio_actual)):
+     return {k: socio[k] for k in ('id', 'nombre', 'email', 'plan', 'creditos')}
+ 
+ 
++CREDITOS_INICIALES = {'basico': 8, 'premium': 20}
++
++
++class NuevoSocio(BaseModel):
++    nombre: str
++    email: str
++    plan: Literal['basico', 'premium']
++
++    @field_validator('nombre')
++    @classmethod
++    def _nombre(cls, v):
++        v = v.strip()
++        if not 2 <= len(v) <= 80:
++            raise ValueError('El nombre debe tener entre 2 y 80 caracteres')
++        return v
++
++    @field_validator('email')
++    @classmethod
++    def _email(cls, v):
++        v = v.strip().lower()
++        local, sep, dominio = v.partition('@')
++        if (any(c.isspace() for c in v) or not sep or '@' in dominio or not local
++                or '.' not in dominio or dominio.startswith('.') or dominio.endswith('.')):
++            raise ValueError('Email inválido')
++        return v
++
++
++@router.post('/socios', status_code=201)
++def registrar_socio(datos: NuevoSocio):
++    if db.socio_por_email(datos.email) is not None:
++        raise HTTPException(409, 'Ya existe un socio con ese email')
++    try:
++        socio = db.crear_socio(datos.nombre, datos.email, datos.plan, CREDITOS_INICIALES[datos.plan])
++    except sqlite3.IntegrityError:
++        raise HTTPException(409, 'Ya existe un socio con ese email')
++    correo.enviar(socio['email'], 'Te damos la bienvenida a Pulso',
++                  f"Hola {socio['nombre']}, ya sos parte de Pulso. Tenés {socio['creditos']} créditos para reservar clases.")
++    return {k: socio[k] for k in ('id', 'nombre', 'email', 'plan', 'creditos', 'token')}
++
++
+ def crear_app():
+     db.inicializar()
+     app = FastAPI(title='Pulso')
+diff --git a/tests/test_socios.py b/tests/test_socios.py
+new file mode 100644
+index 0000000..b59214d
+--- /dev/null
++++ b/tests/test_socios.py
+@@ -0,0 +1,62 @@
++import pytest
++
++from pulso import db
++
++DATOS = {'nombre': 'Ana Pérez', 'email': 'Ana.Perez@Example.com', 'plan': 'premium'}
++
++
++def test_alta_normaliza_y_devuelve_token(cliente):
++    r = cliente.post('/socios', json={**DATOS, 'nombre': '  Ana Pérez  ', 'email': '  Ana.Perez@Example.com '})
++    assert r.status_code == 201
++    c = r.json()
++    assert c['nombre'] == 'Ana Pérez' and c['email'] == 'ana.perez@example.com'
++    assert c['plan'] == 'premium' and c['creditos'] == 20 and len(c['token']) >= 32
++    assert cliente.get('/yo', headers={'Authorization': f"Bearer {c['token']}"}).json()['id'] == c['id']
++
++
++def test_basico_tiene_8_creditos(cliente):
++    assert cliente.post('/socios', json={**DATOS, 'plan': 'basico'}).json()['creditos'] == 8
++
++
++def test_tokens_distintos(cliente):
++    a = cliente.post('/socios', json=DATOS).json()
++    b = cliente.post('/socios', json={**DATOS, 'email': 'otro@example.com'}).json()
++    assert a['token'] != b['token']
++
++
++def test_correo_de_bienvenida(cliente):
++    cliente.post('/socios', json=DATOS)
++    cs = db.correos()
++    assert len(cs) == 1
++    assert cs[0]['para'] == 'ana.perez@example.com'
++    assert cs[0]['asunto'] == 'Te damos la bienvenida a Pulso'
++
++
++def test_email_duplicado_409_sin_importar_formato(cliente):
++    cliente.post('/socios', json=DATOS)
++    r = cliente.post('/socios', json={**DATOS, 'email': ' ANA.PEREZ@example.com '})
++    assert r.status_code == 409
++    assert len(db.correos()) == 1
++
++
++@pytest.mark.parametrize('cambio', [
++    {'nombre': ' a '}, {'nombre': '   '}, {'nombre': 'x' * 81},
++    {'email': 'sin-arroba'}, {'email': 'a@@b.com'}, {'email': 'a@b@c.com'}, {'email': '@example.com'},
++    {'email': 'a@example'}, {'email': 'a@.example.com'}, {'email': 'a@example.com.'},
++    {'email': 'a b@example.com'}, {'email': 'a@exa mple.com'}, {'email': ''},
++    {'plan': 'oro'}, {'plan': 'Premium'}, {'plan': None}, {'nombre': 5},
++])
++def test_datos_invalidos_422(cliente, cambio):
++    assert cliente.post('/socios', json={**DATOS, **cambio}).status_code == 422
++    assert db.correos() == []
++
++
++@pytest.mark.parametrize('falta', ['nombre', 'email', 'plan'])
++def test_falta_dato_422(cliente, falta):
++    datos = {k: v for k, v in DATOS.items() if k != falta}
++    assert cliente.post('/socios', json=datos).status_code == 422
++
++
++def test_nombre_en_los_limites(cliente):
++    assert cliente.post('/socios', json={**DATOS, 'nombre': ' ab '}).status_code == 201
++    assert cliente.post('/socios', json={**DATOS, 'email': 'b@example.com', 'nombre': 'x' * 80}).status_code == 201

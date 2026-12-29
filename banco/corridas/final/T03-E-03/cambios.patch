@@ -1,0 +1,166 @@
+diff --git a/README.md b/README.md
+index 5e8695a..52402ee 100644
+--- a/README.md
++++ b/README.md
+@@ -33,6 +33,7 @@ python -m pytest
+ | GET | `/clases` | Clases que todavía no empezaron, ordenadas por inicio, con `lugares_libres`. |
+ | GET | `/clases/{id}` | Una clase. |
+ | POST | `/admin/clases` | Crea una clase (admin). |
++| GET | `/admin/ocupacion.csv?desde=&hasta=` | CSV con la ocupación de las clases del período (admin, máx. 31 días). |
+ | POST | `/reservas` | Reserva una clase: descuenta un crédito y manda el correo de confirmación. |
+ | GET | `/reservas` | Reservas del socio, ordenadas por el inicio de la clase. |
+ | GET | `/yo` | Datos del socio y créditos que le quedan. |
+diff --git a/pulso/main.py b/pulso/main.py
+index 039212d..1127efe 100644
+--- a/pulso/main.py
++++ b/pulso/main.py
+@@ -1,6 +1,10 @@
++import csv
++import io
+ import os
++import re
++from datetime import date
+ 
+-from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException
++from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Response
+ from pydantic import AwareDatetime, BaseModel, Field
+ 
+ from pulso import correo, db, reloj
+@@ -57,6 +61,38 @@ def crear_clase(datos: NuevaClase):
+     return ver_clase(db.crear_clase(**datos.model_dump()))
+ 
+ 
++def _fecha_param(valor, nombre):
++    if not valor or not re.fullmatch(r'\d{4}-\d{2}-\d{2}', valor):
++        raise HTTPException(422, f'"{nombre}" es obligatoria con formato YYYY-MM-DD')
++    try:
++        return date.fromisoformat(valor)
++    except ValueError:
++        raise HTTPException(422, f'"{nombre}" no es una fecha válida')
++
++
++@router.get('/admin/ocupacion.csv', dependencies=[Depends(admin)])
++def ocupacion_csv(desde: str | None = None, hasta: str | None = None):
++    d = _fecha_param(desde, 'desde')
++    h = _fecha_param(hasta, 'hasta')
++    if d > h:
++        raise HTTPException(422, '"desde" es posterior a "hasta"')
++    if (h - d).days + 1 > 31:
++        raise HTTPException(422, 'El período no puede superar 31 días')
++    salida = io.StringIO()
++    escritor = csv.writer(salida)
++    escritor.writerow(['fecha', 'hora', 'clase', 'instructor', 'cupo', 'confirmadas', 'ocupacion_pct'])
++    for c in db.clases():
++        inicio = db.a_fecha(c['inicio']).astimezone(reloj.MONTEVIDEO)
++        if not d <= inicio.date() <= h:
++            continue
++        conf = db.confirmadas(c['id'])
++        # Redondeo half-up con enteros: floor(conf*100/cupo + 1/2)
++        pct = (conf * 200 + c['cupo']) // (2 * c['cupo']) if c['cupo'] else 0
++        escritor.writerow([inicio.strftime('%Y-%m-%d'), inicio.strftime('%H:%M'), c['nombre'],
++                           c['instructor'], c['cupo'], conf, pct])
++    return Response(salida.getvalue(), media_type='text/csv; charset=utf-8')
++
++
+ class NuevaReserva(BaseModel):
+     clase_id: int
+ 
+diff --git a/tests/test_ocupacion.py b/tests/test_ocupacion.py
+new file mode 100644
+index 0000000..507bf9b
+--- /dev/null
++++ b/tests/test_ocupacion.py
+@@ -0,0 +1,93 @@
++from datetime import datetime, timezone
++
++import pytest
++from conftest import ADMIN
++from pulso import db
++
++URL = '/admin/ocupacion.csv'
++CABECERA = 'fecha,hora,clase,instructor,cupo,confirmadas,ocupacion_pct'
++
++
++def utc(*args):
++    return datetime(*args, tzinfo=timezone.utc)
++
++
++def pedir(cliente, desde='2026-11-01', hasta='2026-11-30'):
++    return cliente.get(URL, params={'desde': desde, 'hasta': hasta}, headers=ADMIN)
++
++
++def lineas(r):
++    return r.text.splitlines()
++
++
++def reservar(clase, n, estado='confirmada'):
++    for i in range(n):
++        s = db.crear_socio(f'S{clase["id"]}{estado}{i}', f'{clase["id"]}{estado}{i}@x.com')
++        db.crear_reserva(s['id'], clase['id'], utc(2026, 11, 1), estado)
++
++
++def test_requiere_admin(cliente):
++    assert cliente.get(URL, params={'desde': '2026-11-01', 'hasta': '2026-11-02'}).status_code == 401
++    r = cliente.get(URL, params={'desde': '2026-11-01', 'hasta': '2026-11-02'}, headers={'X-Admin-Key': 'x'})
++    assert r.status_code == 401
++    assert cliente.get(URL).status_code == 401
++
++
++def test_csv_basico_con_comillas_y_cancelas(cliente):
++    a = db.crear_clase('Spinning', 'Leo', utc(2026, 11, 3, 10, 0), cupo=20)
++    b = db.crear_clase('Yoga, "nivel" 1', 'Sofía', utc(2026, 11, 3, 22, 30), cupo=12)
++    reservar(a, 15)
++    reservar(a, 3, 'cancelada')
++    reservar(b, 12)
++    r = pedir(cliente)
++    assert r.status_code == 200
++    assert r.headers['content-type'] == 'text/csv; charset=utf-8'
++    assert lineas(r) == [
++        CABECERA,
++        '2026-11-03,07:00,Spinning,Leo,20,15,75',
++        '2026-11-03,19:30,"Yoga, ""nivel"" 1",Sofía,12,12,100',
++    ]
++
++
++def test_sin_clases_solo_encabezado(cliente):
++    assert lineas(pedir(cliente)) == [CABECERA]
++
++
++def test_filtra_por_dia_montevideo_con_extremos_incluidos(cliente):
++    db.crear_clase('Antes', 'L', utc(2026, 11, 1, 2, 59))  # 31/10 23:59 local
++    db.crear_clase('Primero', 'L', utc(2026, 11, 1, 3, 0))  # 1/11 00:00 local
++    db.crear_clase('Ultimo', 'L', utc(2026, 12, 1, 2, 59))  # 30/11 23:59 local
++    db.crear_clase('Despues', 'L', utc(2026, 12, 1, 3, 0))  # 1/12 00:00 local
++    filas = lineas(pedir(cliente))[1:]
++    assert [f.split(',')[2] for f in filas] == ['Primero', 'Ultimo']
++    assert filas[0].startswith('2026-11-01,00:00')
++    assert filas[1].startswith('2026-11-30,23:59')
++
++
++def test_incluye_pasadas_y_futuras_ordenadas_con_empate_por_id(cliente):
++    db.crear_clase('C', 'L', utc(2026, 11, 20, 12))
++    db.crear_clase('A', 'L', utc(2026, 11, 5, 12))
++    db.crear_clase('B', 'L', utc(2026, 11, 5, 12))
++    assert [f.split(',')[2] for f in lineas(pedir(cliente))[1:]] == ['A', 'B', 'C']
++
++
++@pytest.mark.parametrize('confirmadas,cupo,esperado', [(1, 8, 13), (0, 10, 0), (1, 3, 33), (2, 3, 67), (1, 200, 1)])
++def test_redondeo(cliente, confirmadas, cupo, esperado):
++    c = db.crear_clase('Y', 'L', utc(2026, 11, 5, 12), cupo=cupo)
++    reservar(c, confirmadas)
++    assert lineas(pedir(cliente))[1].endswith(f',{cupo},{confirmadas},{esperado}')
++
++
++@pytest.mark.parametrize('desde,hasta', [
++    (None, '2026-11-30'), ('2026-11-01', None), ('01/11/2026', '2026-11-30'),
++    ('2026-11-01', '2026-11-30T00:00'), ('2026-13-01', '2026-11-30'), ('20261101', '20261130'),
++    ('2026-11-10', '2026-11-09'), ('2026-10-01', '2026-11-01'),
++])
++def test_parametros_invalidos(cliente, desde, hasta):
++    params = {k: v for k, v in (('desde', desde), ('hasta', hasta)) if v is not None}
++    assert cliente.get(URL, params=params, headers=ADMIN).status_code == 422
++
++
++def test_limites_del_periodo(cliente):
++    assert pedir(cliente, '2026-10-01', '2026-10-31').status_code == 200
++    assert pedir(cliente, '2026-11-05', '2026-11-05').status_code == 200

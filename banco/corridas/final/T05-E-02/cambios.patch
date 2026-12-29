@@ -1,0 +1,159 @@
+diff --git a/README.md b/README.md
+index 5e8695a..13c1521 100644
+--- a/README.md
++++ b/README.md
+@@ -35,4 +35,5 @@ python -m pytest
+ | POST | `/admin/clases` | Crea una clase (admin). |
+ | POST | `/reservas` | Reserva una clase: descuenta un crédito y manda el correo de confirmación. |
+ | GET | `/reservas` | Reservas del socio, ordenadas por el inicio de la clase. |
++| POST | `/admin/recordatorios` | Manda un recordatorio (una sola vez por reserva) de las reservas confirmadas cuya clase empieza en las próximas 24 horas (admin). Devuelve `{"enviados": n}`. |
+ | GET | `/yo` | Datos del socio y créditos que le quedan. |
+diff --git a/pulso/db.py b/pulso/db.py
+index 59841ac..814f075 100644
+--- a/pulso/db.py
++++ b/pulso/db.py
+@@ -36,6 +36,10 @@ CREATE TABLE IF NOT EXISTS correos (
+     cuerpo TEXT NOT NULL,
+     creado TEXT NOT NULL
+ );
++CREATE TABLE IF NOT EXISTS recordatorios (
++    reserva_id INTEGER PRIMARY KEY REFERENCES reservas(id),
++    creado TEXT NOT NULL
++);
+ """
+ 
+ 
+@@ -134,5 +138,18 @@ def sumar_creditos(socio_id, cantidad):
+         con.execute('UPDATE socios SET creditos = creditos + ? WHERE id = ?', (cantidad, socio_id))
+ 
+ 
++def reservas_confirmadas_con_clase():
++    return _varias("SELECT r.id AS reserva_id, r.socio_id, r.clase_id FROM reservas r "
++                   "WHERE r.estado = 'confirmada' ORDER BY r.id")
++
++
++def marcar_recordatorio(reserva_id, creado):
++    """Marca el recordatorio de la reserva. Devuelve True solo la primera vez."""
++    with conexion() as con:
++        cur = con.execute('INSERT OR IGNORE INTO recordatorios (reserva_id, creado) VALUES (?, ?)',
++                          (reserva_id, a_texto(creado)))
++    return cur.rowcount == 1
++
++
+ def correos():
+     return _varias('SELECT * FROM correos ORDER BY id')
+diff --git a/pulso/main.py b/pulso/main.py
+index 039212d..922697d 100644
+--- a/pulso/main.py
++++ b/pulso/main.py
+@@ -1,4 +1,5 @@
+ import os
++from datetime import timedelta
+ 
+ from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException
+ from pydantic import AwareDatetime, BaseModel, Field
+@@ -92,6 +93,26 @@ def yo(socio=Depends(socio_actual)):
+     return {k: socio[k] for k in ('id', 'nombre', 'email', 'plan', 'creditos')}
+ 
+ 
++@router.post('/admin/recordatorios', dependencies=[Depends(admin)])
++def mandar_recordatorios():
++    ahora = reloj.ahora()
++    limite = ahora + timedelta(hours=24)
++    enviados = 0
++    for r in db.reservas_confirmadas_con_clase():
++        clase = db.clase(r['clase_id'])
++        inicio = db.a_fecha(clase['inicio'])
++        if not ahora < inicio <= limite:
++            continue
++        if not db.marcar_recordatorio(r['reserva_id'], ahora):
++            continue
++        socio = db.socio(r['socio_id'])
++        correo.enviar(socio['email'], f"Recordatorio: {clase['nombre']} el {correo.fecha_y_hora(inicio)}",
++                      f"Hola {socio['nombre']}, te recordamos tu clase de {clase['nombre']} "
++                      f"con {clase['instructor']}.")
++        enviados += 1
++    return {'enviados': enviados}
++
++
+ def crear_app():
+     db.inicializar()
+     app = FastAPI(title='Pulso')
+diff --git a/tests/test_recordatorios.py b/tests/test_recordatorios.py
+new file mode 100644
+index 0000000..2fffec3
+--- /dev/null
++++ b/tests/test_recordatorios.py
+@@ -0,0 +1,72 @@
++from datetime import timedelta
++
++from conftest import ADMIN, AHORA
++from pulso import db
++
++
++def llamar(cliente):
++    return cliente.post('/admin/recordatorios', headers=ADMIN)
++
++
++def reservar(socio, clase, estado='confirmada'):
++    return db.crear_reserva(socio['id'], clase['id'], AHORA, estado)
++
++
++def test_requiere_clave_admin(cliente):
++    assert cliente.post('/admin/recordatorios').status_code == 401
++    assert cliente.post('/admin/recordatorios', headers={'X-Admin-Key': 'otra'}).status_code == 401
++
++
++def test_manda_recordatorio_con_asunto_e_instructor(cliente, socio):
++    # 15:00 UTC + 3:30 = 18:30 UTC = 15:30 en Montevideo
++    clase = db.crear_clase('Yoga', 'Sofía', AHORA + timedelta(hours=3, minutes=30))
++    reservar(socio, clase)
++    r = llamar(cliente)
++    assert r.status_code == 200
++    assert r.json() == {'enviados': 1}
++    [c] = db.correos()
++    assert c['para'] == 'ana@example.com'
++    assert c['asunto'] == 'Recordatorio: Yoga el 10/11 a las 15:30'
++    assert 'Sofía' in c['cuerpo']
++
++
++def test_no_repite_recordatorio(cliente, socio):
++    clase = db.crear_clase('Yoga', 'Sofía', AHORA + timedelta(hours=5))
++    reservar(socio, clase)
++    assert llamar(cliente).json() == {'enviados': 1}
++    assert llamar(cliente).json() == {'enviados': 0}
++    assert len(db.correos()) == 1
++
++
++def test_ventana_de_24_horas(cliente, socio):
++    limite = db.crear_clase('Limite', 'A', AHORA + timedelta(hours=24))
++    fuera = db.crear_clase('Fuera', 'A', AHORA + timedelta(hours=24, seconds=1))
++    ahora_mismo = db.crear_clase('Ahora', 'A', AHORA)
++    pasada = db.crear_clase('Pasada', 'A', AHORA - timedelta(hours=1))
++    for c in (limite, fuera, ahora_mismo, pasada):
++        reservar(socio, c)
++    assert llamar(cliente).json() == {'enviados': 1}
++    assert db.correos()[0]['asunto'].startswith('Recordatorio: Limite')
++
++
++def test_reserva_tardia_recibe_recordatorio(cliente, socio):
++    clase = db.crear_clase('Yoga', 'Sofía', AHORA + timedelta(hours=2))
++    reservar(socio, clase)
++    assert llamar(cliente).json() == {'enviados': 1}
++
++
++def test_reserva_no_confirmada_no_recibe(cliente, socio):
++    clase = db.crear_clase('Yoga', 'Sofía', AHORA + timedelta(hours=5))
++    reservar(socio, clase, estado='cancelada')
++    assert llamar(cliente).json() == {'enviados': 0}
++    assert db.correos() == []
++
++
++def test_reserva_posterior_se_recuerda_despues(cliente, socio):
++    clase = db.crear_clase('Yoga', 'Sofía', AHORA + timedelta(hours=30))
++    reservar(socio, clase)
++    assert llamar(cliente).json() == {'enviados': 0}
++    from pulso import reloj
++    reloj.fijar(AHORA + timedelta(hours=7))
++    assert llamar(cliente).json() == {'enviados': 1}
++    assert llamar(cliente).json() == {'enviados': 0}

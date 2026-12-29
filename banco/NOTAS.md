@@ -162,3 +162,48 @@ Pasó T01, T02, T03, T04, T08 y T10. La evaluación original marcó cinco fallas
 **T09.** `base_vieja` creaba la base con `db.inicializar()` del código nuevo y después cargaba las clases viejas. La migración de H corre una sola vez, así que se gastaba con la tabla vacía. En producción la base ya existe cuando arranca la versión nueva: probada así, la solución de H migra bien. Ahora el test arma la base con el esquema viejo, sin usar el código de la solución. El cambio se hizo después de ver el resultado de H. Con el test corregido pasan 13 de 13 H, la solución de referencia y las 10 corridas de calibración de A y B. La app sin arreglar y la solución de H sin su migración fallan. T09-H-01 se reevaluó desde `cambios.patch` y lleva una nota con el resultado original.
 
 **En las 15 tareas, H tiene 8 fallas reales:** T05, T06, T07 y T11 a T15. Es una corrida por tarea, así que no dice si falla siempre en esas ocho.
+
+## Experimento final (28 y 29/12/2026)
+
+450 corridas según `PLAN-FINAL.md`: 15 tareas, 6 versiones y 5 repeticiones. Tardaron 17 horas y costaron 84,73 dólares. Todas terminaron solas, con Claude Code 2.1.312. Ninguna se cortó por un tope, ninguna se repitió y ninguna tocó el banco.
+
+Cambio de A a cada versión, con IC 95 %:
+
+| Métrica | B (Haiku 5.5) | C (esfuerzo alto) | D (tests primero) | E (sin Python) | H (Haiku 4.5) |
+|---|---|---|---|---|---|
+| Costo | -86 % (-88 a -84) | +44 % (+35 a +55) | +12 % (+7 a +17) | +10 % (+6 a +14) | +199 % (+157 a +248) |
+| Tokens de entrada | +268 % (+205 a +343) | +69 % (+51 a +89) | +29 % (+16 a +43) | no concluyente (-16 a +3) | +1587 % (+1259 a +1995) |
+| Tokens de salida | +174 % (+132 a +222) | +50 % (+39 a +61) | +7 % (+4 a +11) | +15 % (+11 a +19) | +315 % (+257 a +381) |
+| Pasos | +84 % (+66 a +104) | +35 % (+26 a +45) | +13 % (+6 a +21) | no concluyente (-12 a +0) | +567 % (+498 a +644) |
+| Duración | +92 % (+59 a +130) | +49 % (+38 a +61) | +11 % (+6 a +17) | equivalente (IC 90 %: +0 a +7) | +469 % (+397 a +550) |
+| **Eficiencia** | trade-off | A domina | A domina | sin conclusión | A domina |
+| Corridas resueltas (A: 75 de 75) | 74 | 75 | 75 | 75 | 43 |
+| **Guarda del éxito** | equivalente | sin variación | sin variación | sin variación | empeora 42,7 puntos (-68,8 a -16,6) |
+
+Los informes están en `generador/resultados/comparaciones/final/`. Con el generador del tag, el de C decía "No se comparó" por un error del lector. Se corrigió esa línea y se regeneraron los cinco, como explican los desvíos del plan. Los de B, D, E y H dan lo mismo que con el generador del tag. En C, excluir T13-C-01 en lugar de corregir la línea da los mismos veredictos, y ninguna métrica cambia más de medio punto.
+
+**Contra lo esperado**
+
+- **C, D y H:** salieron como se esperaba, en eficiencia y en la guarda.
+- **B:** la eficiencia salió como se esperaba. La guarda dio equivalente y no "sin variación", porque falló una corrida.
+- **E: no se cumplió ninguna de las dos.** Se esperaba que diera menos pasos y tardara menos, y que el éxito empeorara o quedara incierto. Tardó lo mismo, costó 10 % más y resolvió las 75. La restricción funcionó: ninguna corrida de E ejecutó Python. Con estas tareas, el modelo no necesitó correr los tests para acertar.
+
+**Fallas**
+
+- **B, 1 de 75:** T15-B-05 (55/56). Al arreglar la inyección SQL, la exportación pasó a rechazar los números con espacios (`1, 2, 3`), que la app original aceptaba. El pedido dice que lo que ve cada uno no cambia, pero los espacios no están documentados, así que la falla es discutible. Si se cuenta como éxito, la guarda de B pasa a "sin variación" y la eficiencia no cambia.
+- **H, 32 de 75:** todas las repeticiones de T11 a T15, 4 de T07, 2 de T06 y 1 de T08. T05, que había fallado en la exploración, esta vez pasó las 5.
+- **T12-H-04:** los tests no terminaron en 10 minutos y cuenta como falla, según el plan.
+- **Revisión:** se rehicieron 21 de las 33 fallas en copias y todas dieron la misma cantidad de tests. No apareció ningún error del banco. Las otras 12, de T12 a T14 con H, no se revisaron una por una.
+
+**Permisos negados** (total, y corridas con al menos uno de 75):
+
+| | A | B | C | D | E | H |
+|---|---|---|---|---|---|---|
+| Permisos negados | 86 | 70 | 79 | 82 | 82 | 238 |
+| Corridas | 73 | 60 | 72 | 75 | 72 | 73 |
+
+**Límites**
+
+- A resolvió las 75, igual que C, D y E: el banco es fácil para Sonnet 5.5. No distingue el éxito entre esas versiones, y "sin variación" no prueba que sean equivalentes.
+- Las cinco comparaciones comparten las corridas de A, y la corrección por comparaciones múltiples es dentro de cada informe.
+- H se eligió después de ver que fallaba. Muestra que la guarda detecta una caída grande, no cuánto peor es Haiku 4.5 en general.

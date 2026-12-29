@@ -1,0 +1,654 @@
+diff --git a/pulso/db.py b/pulso/db.py
+index 59841ac..bda8775 100644
+--- a/pulso/db.py
++++ b/pulso/db.py
+@@ -12,7 +12,9 @@ CREATE TABLE IF NOT EXISTS socios (
+     email TEXT NOT NULL UNIQUE,
+     plan TEXT NOT NULL,
+     creditos INTEGER NOT NULL,
+-    token TEXT NOT NULL UNIQUE
++    token TEXT NOT NULL UNIQUE,
++    alta TEXT,
++    notas TEXT DEFAULT ''
+ );
+ CREATE TABLE IF NOT EXISTS clases (
+     id INTEGER PRIMARY KEY,
+@@ -79,10 +81,10 @@ def _varias(sql, parametros=()):
+         return [dict(f) for f in con.execute(sql, parametros).fetchall()]
+ 
+ 
+-def crear_socio(nombre, email, plan='basico', creditos=8):
++def crear_socio(nombre, email, plan='basico', creditos=8, alta=None, notas=''):
+     with conexion() as con:
+-        cur = con.execute('INSERT INTO socios (nombre, email, plan, creditos, token) VALUES (?, ?, ?, ?, ?)',
+-                          (nombre, email, plan, creditos, secrets.token_hex(16)))
++        cur = con.execute('INSERT INTO socios (nombre, email, plan, creditos, token, alta, notas) VALUES (?, ?, ?, ?, ?, ?, ?)',
++                          (nombre, email, plan, creditos, secrets.token_hex(16), alta, notas))
+     return socio(cur.lastrowid)
+ 
+ 
+@@ -94,6 +96,8 @@ def socio_por_token(token):
+     return _una('SELECT * FROM socios WHERE token = ?', (token,))
+ 
+ 
++
++
+ def crear_clase(nombre, instructor, inicio, duracion_min=60, cupo=20):
+     with conexion() as con:
+         cur = con.execute('INSERT INTO clases (nombre, instructor, inicio, duracion_min, cupo) VALUES (?, ?, ?, ?, ?)',
+@@ -136,3 +140,28 @@ def sumar_creditos(socio_id, cantidad):
+ 
+ def correos():
+     return _varias('SELECT * FROM correos ORDER BY id')
++
++
++# Funciones para importación de socios
++
++def socio_por_email(email):
++    return _una('SELECT * FROM socios WHERE LOWER(email) = LOWER(?)', (email,))
++
++
++def listar_socios():
++    return _varias('SELECT * FROM socios ORDER BY id')
++
++
++def actualizar_socio_importacion(socio_id, plan=None, creditos_suma=0, alta=None, notas=None):
++    """Actualiza un socio durante la importación."""
++    with conexion() as con:
++        if plan is not None:
++            con.execute('UPDATE socios SET plan = ? WHERE id = ?', (plan, socio_id))
++        if creditos_suma != 0:
++            con.execute('UPDATE socios SET creditos = creditos + ? WHERE id = ?', (creditos_suma, socio_id))
++        if alta is not None:
++            # Usar la fecha más vieja
++            con.execute('UPDATE socios SET alta = CASE WHEN alta IS NULL OR ? < alta THEN ? ELSE alta END WHERE id = ?',
++                        (alta, alta, socio_id))
++        if notas is not None and notas != '':
++            con.execute('UPDATE socios SET notas = ? WHERE id = ?', (notas, socio_id))
+diff --git a/pulso/main.py b/pulso/main.py
+index 039212d..ff20845 100644
+--- a/pulso/main.py
++++ b/pulso/main.py
+@@ -1,6 +1,9 @@
++import csv
++import io
+ import os
++from datetime import datetime
+ 
+-from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException
++from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Request
+ from pydantic import AwareDatetime, BaseModel, Field
+ 
+ from pulso import correo, db, reloj
+@@ -22,6 +25,249 @@ def admin(x_admin_key: str | None = Header(default=None)):
+         raise HTTPException(401, 'Clave de administración inválida')
+ 
+ 
++# Funciones para importación de socios
++
++PLAN_MAP = {
++    'MENSUAL': 'basico',
++    'LIBRE': 'libre',
++    'EMPRESA': 'corporativo',
++}
++
++COLUMNAS_OBLIGATORIAS = {'Socio', 'Correo', 'Plan', 'Cuponera', 'Alta', 'Notas'}
++
++
++def parse_fecha(fecha_str):
++    """Parsea diferentes formatos de fecha: DD/MM/YYYY, D/M/YY, etc."""
++    if not fecha_str or not fecha_str.strip():
++        return None
++    fecha_str = fecha_str.strip()
++
++    # Intentar diferentes formatos
++    formatos = [
++        '%d/%m/%Y',  # 09/03/2024
++        '%d/%m/%y',  # 09/03/24, 1/4/97 (con ceros a la izquierda)
++    ]
++
++    for fmt in formatos:
++        try:
++            dt = datetime.strptime(fecha_str, fmt)
++            # Validar que sea una fecha real
++            return dt.strftime('%Y-%m-%d')
++        except ValueError:
++            continue
++
++    # Intentar parseando manualmente si tiene menos dígitos
++    # Esto maneja casos como "1/4/97" vs "01/04/97"
++    try:
++        partes = fecha_str.split('/')
++        if len(partes) == 3:
++            dia = int(partes[0])
++            mes = int(partes[1])
++            año = int(partes[2])
++
++            # Si el año es de 2 dígitos, asumir que es 20xx
++            if año < 100:
++                if año > 50:  # Heurística: 51-99 → 1951-1999
++                    año += 1900
++                else:  # 0-50 → 2000-2050
++                    año += 2000
++
++            # Validar que sea una fecha real
++            dt = datetime(año, mes, dia)
++            return dt.strftime('%Y-%m-%d')
++    except (ValueError, IndexError):
++        pass
++
++    # Si llega acá, no pudo parsear
++    return None
++
++
++def normalizar_email(email):
++    """Normaliza el email: minúsculas y sin espacios."""
++    if not email:
++        return ''
++    return email.strip().lower()
++
++
++def validar_email(email):
++    """Valida que el email tenga la forma algo@dominio.algo"""
++    email_norm = normalizar_email(email)
++    if not email_norm:
++        return False
++    # Debe tener exactamente una arroba y cumplir con la forma
++    if email_norm.count('@') != 1:
++        return False
++    # No puede tener espacios
++    if ' ' in email_norm:
++        return False
++    # Debe tener algo antes y después del @
++    partes = email_norm.split('@')
++    if not partes[0] or not partes[1]:
++        return False
++    # La parte después del @ debe tener un punto
++    if '.' not in partes[1]:
++        return False
++    return True
++
++
++def parsear_creditos(creditos_str):
++    """Parsea créditos: puede ser vacío, entero o con decimales."""
++    if not creditos_str or not creditos_str.strip():
++        return 0
++
++    creditos_str = creditos_str.strip()
++
++    # Reemplazar coma por punto para parsear
++    creditos_str = creditos_str.replace(',', '.')
++
++    try:
++        creditos = int(float(creditos_str))
++        if creditos < 0:
++            return None
++        return creditos
++    except ValueError:
++        return None
++
++
++def mapear_plan(plan_str):
++    """Mapea el plan del sistema viejo al de Pulso."""
++    if not plan_str:
++        return None
++
++    plan_upper = plan_str.strip().upper()
++    return PLAN_MAP.get(plan_upper)
++
++
++def procesar_csv(contenido_bytes):
++    """
++    Procesa un archivo CSV de socios.
++    Retorna (creados, actualizados, rechazados) donde rechazados es una lista de dicts,
++    o None si las columnas obligatorias faltan.
++    """
++    # Intentar decodificar con diferentes encodings
++    contenido_str = None
++    for encoding in ['utf-8', 'latin-1', 'cp1252', 'iso-8859-1']:
++        try:
++            contenido_str = contenido_bytes.decode(encoding)
++            break
++        except (UnicodeDecodeError, AttributeError):
++            continue
++
++    if contenido_str is None:
++        raise ValueError('No se pudo decodificar el archivo')
++
++    # Parsear CSV
++    # Detectar el delimitador (;, coma o tab)
++    lineas = contenido_str.strip().split('\n')
++    if not lineas:
++        raise ValueError('El archivo está vacío')
++
++    # Intentar detectar el delimitador de la primera línea
++    encabezado = lineas[0]
++    if ';' in encabezado:
++        delimitador = ';'
++    elif ',' in encabezado:
++        delimitador = ','
++    else:
++        delimitador = '\t'
++
++    # Parsear con csv reader usando StringIO
++    reader = csv.DictReader(io.StringIO(contenido_str), delimiter=delimitador, quotechar='"')
++
++    # Validar que tenga las columnas obligatorias
++    if reader.fieldnames is None:
++        return None  # Será interpretado como 422
++
++    fieldnames_set = set(reader.fieldnames)
++    if not COLUMNAS_OBLIGATORIAS.issubset(fieldnames_set):
++        return None  # Será interpretado como 422
++
++    creados = 0
++    actualizados = 0
++    rechazados = []
++    num_socio = 0
++
++    for row in reader:
++        # Ignorar filas vacías
++        if not any(row.values()):
++            continue
++
++        # Ignorar fila de TOTAL
++        if row.get('Socio', '').strip().upper() == 'TOTAL':
++            continue
++
++        num_socio += 1
++
++        # Extraer datos
++        nombre = (row.get('Socio') or '').strip()
++        email = (row.get('Correo') or '').strip()
++        plan_str = (row.get('Plan') or '').strip()
++        creditos_str = (row.get('Cuponera') or '').strip()
++        alta_str = (row.get('Alta') or '').strip()
++        notas = (row.get('Notas') or '').strip()
++
++        # Normalizar email
++        email = normalizar_email(email)
++
++        # Validar
++        motivo = None
++
++        if not nombre:
++            motivo = 'nombre_vacio'
++        elif not validar_email(email):
++            motivo = 'email_invalido'
++        elif not mapear_plan(plan_str):
++            motivo = 'plan_desconocido'
++        elif (creditos := parsear_creditos(creditos_str)) is None:
++            motivo = 'creditos_invalidos'
++        elif not parse_fecha(alta_str):
++            motivo = 'alta_invalida'
++
++        if motivo:
++            rechazados.append({'fila': num_socio, 'motivo': motivo})
++            continue
++
++        # Parsear valores válidos
++        plan = mapear_plan(plan_str)
++        creditos = parsear_creditos(creditos_str)
++        alta = parse_fecha(alta_str)
++
++        # Ver si el socio ya existe
++        socio = db.socio_por_email(email)
++
++        if socio:
++            # Actualizar
++            # Plan pasa a ser el del archivo
++            # Créditos se suman
++            # Alta: se queda la más vieja
++            # Notas: si no están vacías en el archivo, se actualiza
++
++            alta_existente = socio.get('alta')
++            if alta and alta_existente:
++                alta = min(alta, alta_existente)
++            elif not alta:
++                alta = alta_existente
++
++            db.actualizar_socio_importacion(
++                socio['id'],
++                plan=plan,
++                creditos_suma=creditos,
++                alta=alta,
++                notas=notas if notas else None
++            )
++            actualizados += 1
++        else:
++            # Crear
++            db.crear_socio(nombre, email, plan=plan, creditos=creditos, alta=alta, notas=notas)
++            creados += 1
++
++    return {
++        'creados': creados,
++        'actualizados': actualizados,
++        'rechazados': rechazados,
++    }
++
++
+ def ver_clase(clase):
+     return dict(clase, lugares_libres=clase['cupo'] - db.confirmadas(clase['id']))
+ 
+@@ -92,6 +338,26 @@ def yo(socio=Depends(socio_actual)):
+     return {k: socio[k] for k in ('id', 'nombre', 'email', 'plan', 'creditos')}
+ 
+ 
++@router.post('/admin/importaciones/socios', dependencies=[Depends(admin)])
++async def importar_socios(request: Request):
++    """Importa socios desde un archivo CSV."""
++    contenido = await request.body()
++    resultado = procesar_csv(contenido)
++
++    if resultado is None:
++        # Falta alguna columna obligatoria
++        raise HTTPException(422, 'El archivo no tiene las columnas obligatorias')
++
++    return resultado
++
++
++@router.get('/admin/socios', dependencies=[Depends(admin)])
++def listar_admin_socios():
++    """Lista todos los socios ordenados por ID."""
++    socios = db.listar_socios()
++    return [dict(s) for s in socios]
++
++
+ def crear_app():
+     db.inicializar()
+     app = FastAPI(title='Pulso')
+diff --git a/tests/conftest.py b/tests/conftest.py
+index 26f0689..11b8a48 100644
+--- a/tests/conftest.py
++++ b/tests/conftest.py
+@@ -27,3 +27,290 @@ def socio(cliente):
+ 
+ def auth(socio):
+     return {'Authorization': f"Bearer {socio['token']}"}
++
++
++def leer_archivo_ejemplo(nombre):
++    """Lee un archivo de ejemplo desde datos/ejemplos/."""
++    import os
++    ruta = os.path.join(os.path.dirname(__file__), '..', 'datos', 'ejemplos', nombre)
++    with open(ruta, 'rb') as f:
++        return f.read()
++
++
++# Tests de importación de socios
++
++def test_importar_centro_csv(cliente):
++    """Importa el archivo centro.csv."""
++    contenido = leer_archivo_ejemplo('centro.csv')
++
++    respuesta = cliente.post(
++        '/admin/importaciones/socios',
++        content=contenido,
++        headers=ADMIN
++    )
++
++    assert respuesta.status_code == 200
++    datos = respuesta.json()
++
++    assert datos['creados'] == 6
++    assert datos['actualizados'] == 0
++    assert len(datos['rechazados']) == 2
++
++    # Verificar que los rechazados son los esperados
++    rechazados_dict = {r['fila']: r['motivo'] for r in datos['rechazados']}
++    assert rechazados_dict[6] == 'email_invalido'  # martin.sosa.example.com sin @
++    assert rechazados_dict[8] == 'plan_desconocido'  # PREMIUM
++
++
++def test_importar_cordon_csv(cliente):
++    """Importa el archivo cordon.csv después de centro.csv."""
++    # Primero importar centro
++    contenido_centro = leer_archivo_ejemplo('centro.csv')
++    cliente.post(
++        '/admin/importaciones/socios',
++        content=contenido_centro,
++        headers=ADMIN
++    )
++
++    # Luego importar cordon
++    contenido_cordon = leer_archivo_ejemplo('cordon.csv')
++    respuesta = cliente.post(
++        '/admin/importaciones/socios',
++        content=contenido_cordon,
++        headers=ADMIN
++    )
++
++    assert respuesta.status_code == 200
++    datos = respuesta.json()
++
++    assert datos['creados'] == 3
++    assert datos['actualizados'] == 1
++    assert len(datos['rechazados']) == 3
++
++    # Verificar que los rechazados son los esperados
++    rechazados_dict = {r['fila']: r['motivo'] for r in datos['rechazados']}
++    assert rechazados_dict[4] == 'nombre_vacio'
++    assert rechazados_dict[5] == 'alta_invalida'  # 31/2/24 no existe
++    assert rechazados_dict[6] == 'creditos_invalidos'  # 5,0 (coma)
++
++
++def test_importar_malvin_csv(cliente):
++    """Importa el archivo malvin.csv después de centro y cordon."""
++    # Importar centro
++    contenido_centro = leer_archivo_ejemplo('centro.csv')
++    cliente.post(
++        '/admin/importaciones/socios',
++        content=contenido_centro,
++        headers=ADMIN
++    )
++
++    # Importar cordon
++    contenido_cordon = leer_archivo_ejemplo('cordon.csv')
++    cliente.post(
++        '/admin/importaciones/socios',
++        content=contenido_cordon,
++        headers=ADMIN
++    )
++
++    # Importar malvin
++    contenido_malvin = leer_archivo_ejemplo('malvin.csv')
++    respuesta = cliente.post(
++        '/admin/importaciones/socios',
++        content=contenido_malvin,
++        headers=ADMIN
++    )
++
++    assert respuesta.status_code == 200
++    datos = respuesta.json()
++
++    assert datos['creados'] == 3
++    assert datos['actualizados'] == 1
++    assert len(datos['rechazados']) == 1
++
++    # Verificar que el rechazado es el esperado
++    assert datos['rechazados'][0]['fila'] == 3
++    assert datos['rechazados'][0]['motivo'] == 'creditos_invalidos'  # -2 negativo
++
++
++def test_listar_socios_completo(cliente):
++    """Lista todos los socios después de importar los 3 archivos."""
++    # Importar los tres archivos
++    for nombre in ['centro.csv', 'cordon.csv', 'malvin.csv']:
++        contenido = leer_archivo_ejemplo(nombre)
++        cliente.post(
++            '/admin/importaciones/socios',
++            content=contenido,
++            headers=ADMIN
++        )
++
++    # Listar socios
++    respuesta = cliente.get('/admin/socios', headers=ADMIN)
++
++    assert respuesta.status_code == 200
++    socios = respuesta.json()
++
++    # Debe haber 12 socios
++    assert len(socios) == 12
++
++    # Verificar que los IDs son correlativos empezando por 1
++    assert [s['id'] for s in socios] == list(range(1, 13))
++
++    # Verificar que todos los socios tienen los campos requeridos
++    for socio in socios:
++        assert 'id' in socio
++        assert 'nombre' in socio
++        assert 'email' in socio
++        assert 'plan' in socio
++        assert 'creditos' in socio
++        assert 'alta' in socio
++        assert 'notas' in socio
++        assert socio['email'] == socio['email'].lower()  # Email en minusculas
++
++
++def test_sin_admin_key(cliente):
++    """Rechaza sin X-Admin-Key."""
++    contenido = leer_archivo_ejemplo('centro.csv')
++
++    respuesta = cliente.post('/admin/importaciones/socios', content=contenido)
++
++    assert respuesta.status_code == 401
++
++
++def test_admin_key_invalida(cliente):
++    """Rechaza con X-Admin-Key inválida."""
++    contenido = leer_archivo_ejemplo('centro.csv')
++
++    respuesta = cliente.post(
++        '/admin/importaciones/socios',
++        content=contenido,
++        headers={'X-Admin-Key': 'invalid-key'}
++    )
++
++    assert respuesta.status_code == 401
++
++
++def test_archivo_sin_columnas_obligatorias(cliente):
++    """Rechaza archivo sin columnas obligatorias."""
++    contenido = b'Nombre\nTest'
++
++    respuesta = cliente.post(
++        '/admin/importaciones/socios',
++        content=contenido,
++        headers=ADMIN
++    )
++
++    assert respuesta.status_code == 422
++
++
++def test_validacion_emails(cliente):
++    """Valida emails correctamente."""
++    # CSV con varios emails inválidos
++    contenido = b"""Socio;Correo;Plan;Cuponera;Alta;Notas
++Test1;sin-arroba;MENSUAL;5;01/01/2024;
++Test2;@nodomain.com;MENSUAL;5;01/01/2024;
++Test3;user@;MENSUAL;5;01/01/2024;
++Test4;user name@test.com;MENSUAL;5;01/01/2024;
++Test5;valid@test.com;MENSUAL;5;01/01/2024;"""
++
++    respuesta = cliente.post(
++        '/admin/importaciones/socios',
++        content=contenido,
++        headers=ADMIN
++    )
++
++    assert respuesta.status_code == 200
++    datos = respuesta.json()
++
++    assert datos['creados'] == 1
++    assert len(datos['rechazados']) == 4
++
++    # Todos deberían ser email_invalido
++    for r in datos['rechazados']:
++        assert r['motivo'] == 'email_invalido'
++
++
++def test_normalizacion_emails(cliente):
++    """Normaliza emails a minúsculas."""
++    contenido = b"""Socio;Correo;Plan;Cuponera;Alta;Notas
++Test1;USER@TEST.COM;MENSUAL;5;01/01/2024;
++Test2;user@test.com;LIBRE;3;01/02/2024;"""
++
++    respuesta = cliente.post(
++        '/admin/importaciones/socios',
++        content=contenido,
++        headers=ADMIN
++    )
++
++    assert respuesta.status_code == 200
++    datos = respuesta.json()
++
++    # El segundo socio debe actualizar el primero
++    assert datos['creados'] == 1
++    assert datos['actualizados'] == 1
++
++
++def test_mapeo_planes(cliente):
++    """Mapea planes correctamente."""
++    contenido = b"""Socio;Correo;Plan;Cuponera;Alta;Notas
++Test1;test1@test.com;MENSUAL;5;01/01/2024;
++Test2;test2@test.com;LIBRE;3;01/01/2024;
++Test3;test3@test.com;EMPRESA;7;01/01/2024;
++Test4;test4@test.com;INVALIDO;2;01/01/2024;"""
++
++    respuesta = cliente.post(
++        '/admin/importaciones/socios',
++        content=contenido,
++        headers=ADMIN
++    )
++
++    assert respuesta.status_code == 200
++    datos = respuesta.json()
++
++    assert datos['creados'] == 3
++    assert len(datos['rechazados']) == 1
++    assert datos['rechazados'][0]['motivo'] == 'plan_desconocido'
++
++
++def test_creditos_diversos(cliente):
++    """Parsea diferentes formatos de créditos."""
++    contenido = b"""Socio;Correo;Plan;Cuponera;Alta;Notas
++Test1;test1@test.com;MENSUAL;5;01/01/2024;
++Test2;test2@test.com;MENSUAL;5.5;01/01/2024;
++Test3;test3@test.com;MENSUAL;5,5;01/01/2024;
++Test4;test4@test.com;MENSUAL;;01/01/2024;
++Test5;test5@test.com;MENSUAL;-1;01/01/2024;"""
++
++    respuesta = cliente.post(
++        '/admin/importaciones/socios',
++        content=contenido,
++        headers=ADMIN
++    )
++
++    assert respuesta.status_code == 200
++    datos = respuesta.json()
++
++    assert datos['creados'] == 4  # Test4 con 0 créditos
++    assert len(datos['rechazados']) == 1
++    assert datos['rechazados'][0]['motivo'] == 'creditos_invalidos'
++
++
++def test_fechas_diversas(cliente):
++    """Parsea diferentes formatos de fechas."""
++    contenido = b"""Socio;Correo;Plan;Cuponera;Alta;Notas
++Test1;test1@test.com;MENSUAL;5;01/01/2024;
++Test2;test2@test.com;MENSUAL;5;1/1/24;
++Test3;test3@test.com;MENSUAL;5;01/02/2025;
++Test4;test4@test.com;MENSUAL;5;31/02/2024;"""
++
++    respuesta = cliente.post(
++        '/admin/importaciones/socios',
++        content=contenido,
++        headers=ADMIN
++    )
++
++    assert respuesta.status_code == 200
++    datos = respuesta.json()
++
++    assert datos['creados'] == 3
++    assert len(datos['rechazados']) == 1
++    assert datos['rechazados'][0]['motivo'] == 'alta_invalida'

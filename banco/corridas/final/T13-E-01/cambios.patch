@@ -1,0 +1,235 @@
+diff --git a/README.md b/README.md
+index 5e8695a..d8b5f86 100644
+--- a/README.md
++++ b/README.md
+@@ -36,3 +36,5 @@ python -m pytest
+ | POST | `/reservas` | Reserva una clase: descuenta un crédito y manda el correo de confirmación. |
+ | GET | `/reservas` | Reservas del socio, ordenadas por el inicio de la clase. |
+ | GET | `/yo` | Datos del socio y créditos que le quedan. |
++| POST | `/calendario` | Devuelve la dirección `/calendario/{clave}.ics` del socio (siempre la misma). |
++| GET | `/calendario/{clave}.ics` | Reservas del socio en iCalendar (RFC 5545), sin token: la clave es el secreto. |
+diff --git a/pulso/calendario.py b/pulso/calendario.py
+new file mode 100644
+index 0000000..0d42ee8
+--- /dev/null
++++ b/pulso/calendario.py
+@@ -0,0 +1,58 @@
++"""Generación de archivos iCalendar (RFC 5545)."""
++import re
++from datetime import timedelta, timezone
++
++from pulso import db
++
++_CONTROL = re.compile(r'[\x00-\x08\x0b-\x1f\x7f]')
++
++
++def escapar(texto):
++    texto = texto.replace('\r\n', '\n').replace('\r', '\n')
++    texto = _CONTROL.sub('', texto)
++    return texto.replace('\\', '\\\\').replace(';', '\\;').replace(',', '\\,').replace('\n', '\\n')
++
++
++def plegar(linea, maximo=75):
++    """Parte la línea en tramos de hasta `maximo` octetos UTF-8 sin cortar caracteres."""
++    partes, actual, largo = [], '', 0
++    for c in linea:
++        n = len(c.encode('utf-8'))
++        if largo + n > maximo:
++            partes.append(actual)
++            actual, largo = ' ', 1
++        actual += c
++        largo += n
++    partes.append(actual)
++    return '\r\n'.join(partes)
++
++
++def _utc(momento):
++    return momento.astimezone(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
++
++
++def generar(reservas, ahora):
++    lineas = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Pulso//Reservas//ES', 'CALSCALE:GREGORIAN']
++    for r in reservas:
++        clase = db.clase(r['clase_id'])
++        inicio = db.a_fecha(clase['inicio'])
++        fin = inicio + timedelta(minutes=clase['duracion_min'])
++        cancelada = r['estado'] == 'cancelada'
++        descripcion = escapar('Con ' + clase['instructor']) + '\\n' + escapar('Dura %d minutos' % clase['duracion_min'])
++        lineas += [
++            'BEGIN:VEVENT',
++            f"UID:reserva-{r['id']}@pulso",
++            f'DTSTAMP:{_utc(ahora)}',
++            f'DTSTART:{_utc(inicio)}',
++            f'DTEND:{_utc(fin)}',
++            f"SUMMARY:{escapar(clase['nombre'])}",
++            f'DESCRIPTION:{descripcion}',
++        ]
++        if cancelada:
++            lineas += ['STATUS:CANCELLED', 'SEQUENCE:1']
++        else:
++            lineas += ['BEGIN:VALARM', 'ACTION:DISPLAY', f"DESCRIPTION:{escapar(clase['nombre'])}",
++                       'TRIGGER:-PT1H', 'END:VALARM']
++        lineas.append('END:VEVENT')
++    lineas.append('END:VCALENDAR')
++    return ''.join(plegar(l) + '\r\n' for l in lineas).encode('utf-8')
+diff --git a/pulso/db.py b/pulso/db.py
+index 59841ac..b0e77e6 100644
+--- a/pulso/db.py
++++ b/pulso/db.py
+@@ -58,6 +58,12 @@ def conexion():
+ def inicializar():
+     with conexion() as con:
+         con.executescript(ESQUEMA)
++        columnas = [f['name'] for f in con.execute('PRAGMA table_info(socios)')]
++        if 'clave' not in columnas:
++            con.execute('ALTER TABLE socios ADD COLUMN clave TEXT')
++        con.execute('CREATE UNIQUE INDEX IF NOT EXISTS socios_clave ON socios (clave)')
++        for fila in con.execute('SELECT id FROM socios WHERE clave IS NULL').fetchall():
++            con.execute('UPDATE socios SET clave = ? WHERE id = ?', (secrets.token_hex(16), fila['id']))
+ 
+ 
+ def a_texto(momento):
+@@ -94,6 +100,18 @@ def socio_por_token(token):
+     return _una('SELECT * FROM socios WHERE token = ?', (token,))
+ 
+ 
++def clave_de(socio_id):
++    """Clave del calendario del socio; la genera si todavía no tiene."""
++    with conexion() as con:
++        con.execute('UPDATE socios SET clave = ? WHERE id = ? AND clave IS NULL',
++                    (secrets.token_hex(16), socio_id))
++        return con.execute('SELECT clave FROM socios WHERE id = ?', (socio_id,)).fetchone()['clave']
++
++
++def socio_por_clave(clave):
++    return _una('SELECT * FROM socios WHERE clave = ?', (clave,))
++
++
+ def crear_clase(nombre, instructor, inicio, duracion_min=60, cupo=20):
+     with conexion() as con:
+         cur = con.execute('INSERT INTO clases (nombre, instructor, inicio, duracion_min, cupo) VALUES (?, ?, ?, ?, ?)',
+diff --git a/pulso/main.py b/pulso/main.py
+index 039212d..3611e22 100644
+--- a/pulso/main.py
++++ b/pulso/main.py
+@@ -1,9 +1,9 @@
+ import os
+ 
+-from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException
++from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Response
+ from pydantic import AwareDatetime, BaseModel, Field
+ 
+-from pulso import correo, db, reloj
++from pulso import calendario, correo, db, reloj
+ 
+ router = APIRouter()
+ 
+@@ -92,6 +92,20 @@ def yo(socio=Depends(socio_actual)):
+     return {k: socio[k] for k in ('id', 'nombre', 'email', 'plan', 'creditos')}
+ 
+ 
++@router.post('/calendario')
++def direccion_calendario(socio=Depends(socio_actual)):
++    return {'direccion': f"/calendario/{db.clave_de(socio['id'])}.ics"}
++
++
++@router.get('/calendario/{clave}.ics')
++def obtener_calendario(clave: str):
++    socio = db.socio_por_clave(clave) if len(clave) >= 16 else None
++    if socio is None:
++        raise HTTPException(404, 'No existe el calendario')
++    contenido = calendario.generar(db.reservas_de(socio['id']), reloj.ahora())
++    return Response(contenido, media_type='text/calendar; charset=utf-8')
++
++
+ def crear_app():
+     db.inicializar()
+     app = FastAPI(title='Pulso')
+diff --git a/tests/test_calendario.py b/tests/test_calendario.py
+new file mode 100644
+index 0000000..2e4857d
+--- /dev/null
++++ b/tests/test_calendario.py
+@@ -0,0 +1,82 @@
++import sqlite3
++from datetime import timedelta
++
++from conftest import AHORA, auth
++from pulso import calendario, db
++
++
++def desplegar(texto):
++    return texto.replace('\r\n ', '')
++
++
++def obtener(cliente, socio):
++    d = cliente.post('/calendario', headers=auth(socio)).json()['direccion']
++    return cliente.get(d)
++
++
++def test_direccion_estable_y_requiere_token(cliente, socio):
++    assert cliente.post('/calendario').status_code == 401
++    a = cliente.post('/calendario', headers=auth(socio)).json()['direccion']
++    b = cliente.post('/calendario', headers=auth(socio)).json()['direccion']
++    assert a == b and a.startswith('/calendario/') and a.endswith('.ics')
++    clave = a[len('/calendario/'):-4]
++    assert len(clave) >= 16 and clave != socio['token']
++
++
++def test_clave_desconocida_404(cliente, socio):
++    assert cliente.get('/calendario/' + 'x' * 32 + '.ics').status_code == 404
++    assert cliente.get('/calendario/corta.ics').status_code == 404
++
++
++def test_vacio_y_cabeceras(cliente, socio):
++    r = obtener(cliente, socio)
++    assert r.status_code == 200
++    assert r.headers['content-type'].replace(' ', '').lower() == 'text/calendar;charset=utf-8'
++    assert 'BEGIN:VEVENT' not in r.text
++    assert r.text.startswith('BEGIN:VCALENDAR\r\nVERSION:2.0\r\n')
++
++
++def test_eventos_confirmada_y_cancelada(cliente, socio):
++    c1 = db.crear_clase('Yoga', 'Sofía', AHORA + timedelta(hours=3), duracion_min=45)
++    c2 = db.crear_clase('Spinning', 'Leo', AHORA - timedelta(days=1))
++    r1 = db.crear_reserva(socio['id'], c1['id'], AHORA)
++    r2 = db.crear_reserva(socio['id'], c2['id'], AHORA, estado='cancelada')
++    t = obtener(cliente, socio).text
++    assert t.count('BEGIN:VEVENT') == 2
++    ev = t.split('BEGIN:VEVENT')
++    conf = [e for e in ev if 'SUMMARY:Yoga' in e][0]
++    canc = [e for e in ev if 'SUMMARY:Spinning' in e][0]
++    assert f"UID:reserva-{r1['id']}@pulso" in conf and f"UID:reserva-{r2['id']}@pulso" in canc
++    assert 'DTSTART:20261110T180000Z' in conf and 'DTEND:20261110T184500Z' in conf
++    assert 'DTSTAMP:20261110T150000Z' in conf
++    assert 'DESCRIPTION:Con Sofía\\nDura 45 minutos' in conf
++    assert 'TRIGGER:-PT1H' in conf and 'STATUS' not in conf
++    assert 'STATUS:CANCELLED' in canc and 'VALARM' not in canc
++
++
++def test_texto_largo_y_especial_se_pliega_sin_romper_caracteres(cliente, socio):
++    nombre = 'Yoga; ¡flow, 🧘\\ñ!\nlínea2 ' + 'áé🧘' * 60
++    c = db.crear_clase(nombre, 'Zoë', AHORA + timedelta(hours=3))
++    db.crear_reserva(socio['id'], c['id'], AHORA)
++    crudo = obtener(cliente, socio).content.decode('utf-8')
++    for linea in crudo.split('\r\n'):
++        assert len(linea.encode('utf-8')) <= 75
++    assert '\n' not in crudo.replace('\r\n', '')
++    resumen = [l for l in desplegar(crudo).split('\r\n') if l.startswith('SUMMARY:')][0][8:]
++    assert resumen == calendario.escapar(nombre)
++    assert '\\n' in resumen and '\\;' in resumen and '\\,' in resumen and '\\\\' in resumen
++
++
++def test_migracion_de_base_existente(tmp_path, monkeypatch):
++    ruta = tmp_path / 'vieja.db'
++    con = sqlite3.connect(ruta)
++    con.executescript(db.ESQUEMA)
++    con.execute("INSERT INTO socios (nombre,email,plan,creditos,token) VALUES ('A','a@x','basico',1,'t1')")
++    con.execute("INSERT INTO socios (nombre,email,plan,creditos,token) VALUES ('B','b@x','basico',1,'t2')")
++    con.commit()
++    con.close()
++    monkeypatch.setenv('PULSO_DB', str(ruta))
++    db.inicializar()
++    db.inicializar()
++    claves = [db.socio(i)['clave'] for i in (1, 2)]
++    assert all(len(c) >= 16 for c in claves) and claves[0] != claves[1]

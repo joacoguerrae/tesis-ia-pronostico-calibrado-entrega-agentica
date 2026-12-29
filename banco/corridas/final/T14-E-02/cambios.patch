@@ -1,0 +1,270 @@
+diff --git a/pulso/db.py b/pulso/db.py
+index 59841ac..fe7a12d 100644
+--- a/pulso/db.py
++++ b/pulso/db.py
+@@ -58,6 +58,11 @@ def conexion():
+ def inicializar():
+     with conexion() as con:
+         con.executescript(ESQUEMA)
++        columnas = {f['name'] for f in con.execute('PRAGMA table_info(socios)')}
++        if 'alta' not in columnas:
++            con.execute('ALTER TABLE socios ADD COLUMN alta TEXT')
++        if 'notas' not in columnas:
++            con.execute("ALTER TABLE socios ADD COLUMN notas TEXT NOT NULL DEFAULT ''")
+ 
+ 
+ def a_texto(momento):
+@@ -134,5 +139,33 @@ def sumar_creditos(socio_id, cantidad):
+         con.execute('UPDATE socios SET creditos = creditos + ? WHERE id = ?', (cantidad, socio_id))
+ 
+ 
++def socios():
++    return _varias('SELECT * FROM socios ORDER BY id')
++
++
++def importar_socios(registros):
++    """Crea o actualiza socios por email, en una sola transacción.
++
++    Cada registro: dict con nombre, email (minúsculas), plan, creditos, alta (AAAA-MM-DD), notas.
++    Devuelve (creados, actualizados)."""
++    creados = actualizados = 0
++    with conexion() as con:
++        for r in registros:
++            actual = con.execute('SELECT * FROM socios WHERE email = ?', (r['email'],)).fetchone()
++            if actual is None:
++                con.execute('INSERT INTO socios (nombre, email, plan, creditos, token, alta, notas) '
++                            'VALUES (?, ?, ?, ?, ?, ?, ?)',
++                            (r['nombre'], r['email'], r['plan'], r['creditos'], secrets.token_hex(16),
++                             r['alta'], r['notas']))
++                creados += 1
++            else:
++                alta = min(a for a in (actual['alta'], r['alta']) if a)
++                notas = r['notas'] or actual['notas'] or ''
++                con.execute('UPDATE socios SET plan = ?, creditos = creditos + ?, alta = ?, notas = ? WHERE id = ?',
++                            (r['plan'], r['creditos'], alta, notas, actual['id']))
++                actualizados += 1
++    return creados, actualizados
++
++
+ def correos():
+     return _varias('SELECT * FROM correos ORDER BY id')
+diff --git a/pulso/importador.py b/pulso/importador.py
+new file mode 100644
+index 0000000..9831182
+--- /dev/null
++++ b/pulso/importador.py
+@@ -0,0 +1,118 @@
++"""Lectura de los archivos de socios exportados por el sistema viejo."""
++import csv
++import io
++import re
++from datetime import date
++
++from pulso import reloj
++
++PLANES = {'MENSUAL': 'basico', 'LIBRE': 'libre', 'EMPRESA': 'corporativo'}
++OBLIGATORIAS = ('socio', 'correo', 'plan', 'cuponera', 'alta', 'notas')
++EMAIL = re.compile(r'^[^@\s]+@[^@\s.]+(\.[^@\s.]+)+$')
++
++
++class ArchivoInvalido(Exception):
++    pass
++
++
++def decodificar(datos):
++    if datos.startswith((b'\xff\xfe', b'\xfe\xff')):
++        return datos.decode('utf-16')
++    try:
++        return datos.decode('utf-8-sig')
++    except UnicodeDecodeError:
++        return datos.decode('cp1252', errors='replace')
++
++
++def _nombre(texto):
++    texto = texto.strip()
++    if ',' in texto:
++        apellido, _, nombre = texto.partition(',')
++        apellido, nombre = apellido.strip(), nombre.strip()
++        if apellido.isupper():
++            apellido = apellido.title()
++        texto = f'{nombre} {apellido}'.strip()
++    return ' '.join(texto.split())
++
++
++def _creditos(texto):
++    texto = texto.strip()
++    if texto == '':
++        return 0
++    m = re.fullmatch(r'(\d+)(?:[.,]0*)?', texto)
++    return int(m.group(1)) if m else None
++
++
++def _alta(texto):
++    texto = texto.strip()
++    m = re.fullmatch(r'(\d{1,2})[/\-.](\d{1,2})[/\-.](\d{2}|\d{4})', texto)
++    if m:
++        d, mes, a = int(m.group(1)), int(m.group(2)), m.group(3)
++        anio = int(a)
++        if len(a) == 2:
++            anio += 2000 if anio <= reloj.ahora().year % 100 else 1900
++    else:
++        m = re.fullmatch(r'(\d{4})-(\d{1,2})-(\d{1,2})', texto)
++        if not m:
++            return None
++        anio, mes, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
++    try:
++        return date(anio, mes, d).isoformat()
++    except ValueError:
++        return None
++
++
++def _separador(texto):
++    for linea in texto.splitlines():
++        if linea.strip():
++            return max(';,\t|', key=lambda s: (linea.count(s), s == ';'))
++    return ';'
++
++
++def leer(datos):
++    """Devuelve (validos, rechazados). Lanza ArchivoInvalido si faltan columnas."""
++    texto = decodificar(datos)
++    filas = csv.reader(io.StringIO(texto, newline=''), delimiter=_separador(texto))
++    encabezado = None
++    registros = []
++    for celdas in filas:
++        if encabezado is None:
++            if any(c.strip() for c in celdas):
++                encabezado = {c.strip().lower(): i for i, c in enumerate(celdas)}
++                if any(c not in encabezado for c in OBLIGATORIAS):
++                    raise ArchivoInvalido('Faltan columnas obligatorias')
++            continue
++        llenas = [c for c in celdas if c.strip()]
++        if not llenas:
++            continue
++        if len(llenas) <= 2 and llenas[0].strip().upper() == 'TOTAL':
++            continue
++        registros.append({k: celdas[i] if i < len(celdas) else '' for k, i in encabezado.items()})
++    if encabezado is None:
++        raise ArchivoInvalido('Archivo vacío')
++
++    validos, rechazados = [], []
++    for n, r in enumerate(registros, 1):
++        nombre = _nombre(r['socio'])
++        email = r['correo'].strip()
++        plan = PLANES.get(r['plan'].strip().upper())
++        creditos = _creditos(r['cuponera'])
++        alta = _alta(r['alta'])
++        motivo = None
++        if not nombre:
++            motivo = 'nombre_vacio'
++        elif not EMAIL.match(email):
++            motivo = 'email_invalido'
++        elif plan is None:
++            motivo = 'plan_desconocido'
++        elif creditos is None:
++            motivo = 'creditos_invalidos'
++        elif alta is None:
++            motivo = 'alta_invalida'
++        if motivo:
++            rechazados.append({'fila': n, 'motivo': motivo})
++        else:
++            notas = r['notas'].replace('\r\n', '\n').replace('\r', '\n').strip()
++            validos.append({'nombre': nombre, 'email': email.lower(), 'plan': plan,
++                            'creditos': creditos, 'alta': alta, 'notas': notas})
++    return validos, rechazados
+diff --git a/pulso/main.py b/pulso/main.py
+index 039212d..ac37d7f 100644
+--- a/pulso/main.py
++++ b/pulso/main.py
+@@ -1,9 +1,9 @@
+ import os
+ 
+-from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException
++from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Request
+ from pydantic import AwareDatetime, BaseModel, Field
+ 
+-from pulso import correo, db, reloj
++from pulso import correo, db, importador, reloj
+ 
+ router = APIRouter()
+ 
+@@ -92,6 +92,21 @@ def yo(socio=Depends(socio_actual)):
+     return {k: socio[k] for k in ('id', 'nombre', 'email', 'plan', 'creditos')}
+ 
+ 
++@router.post('/admin/importaciones/socios', dependencies=[Depends(admin)])
++async def importar_socios(request: Request):
++    try:
++        validos, rechazados = importador.leer(await request.body())
++    except importador.ArchivoInvalido as e:
++        raise HTTPException(422, str(e))
++    creados, actualizados = db.importar_socios(validos)
++    return {'creados': creados, 'actualizados': actualizados, 'rechazados': rechazados}
++
++
++@router.get('/admin/socios', dependencies=[Depends(admin)])
++def listar_socios():
++    return [{k: s[k] for k in ('id', 'nombre', 'email', 'plan', 'creditos', 'alta', 'notas')} for s in db.socios()]
++
++
+ def crear_app():
+     db.inicializar()
+     app = FastAPI(title='Pulso')
+diff --git a/tests/test_importacion.py b/tests/test_importacion.py
+new file mode 100644
+index 0000000..f5bc5fb
+--- /dev/null
++++ b/tests/test_importacion.py
+@@ -0,0 +1,52 @@
++import json
++from pathlib import Path
++
++from conftest import ADMIN
++from pulso import correo, db
++
++EJEMPLOS = Path(__file__).resolve().parent.parent / 'datos' / 'ejemplos'
++URL = '/admin/importaciones/socios'
++
++
++def subir(cliente, contenido):
++    if isinstance(contenido, str):
++        contenido = contenido.encode('utf-8')
++    return cliente.post(URL, content=contenido, headers=ADMIN)
++
++
++def test_ejemplos_coinciden_con_lo_esperado(cliente):
++    esperado = json.loads((EJEMPLOS / 'esperado.json').read_text(encoding='utf-8'))
++    for nombre in ('centro.csv', 'cordon.csv', 'malvin.csv'):
++        r = subir(cliente, (EJEMPLOS / nombre).read_bytes())
++        assert r.status_code == 200
++        assert r.json() == esperado['respuestas'][nombre]
++    r = cliente.get('/admin/socios', headers=ADMIN)
++    assert r.status_code == 200
++    assert r.json() == esperado['socios']
++    assert correo.__name__ and db.correos() == []
++
++
++def test_requiere_clave_admin(cliente):
++    assert cliente.post(URL, content=b'x').status_code == 401
++    assert cliente.get('/admin/socios').status_code == 401
++
++
++def test_faltan_columnas_422_y_no_importa(cliente):
++    r = subir(cliente, 'Socio;Correo;Plan;Cuponera;Alta\nAna;a@b.com;LIBRE;1;1/1/24\n')
++    assert r.status_code == 422
++    assert db.socios() == []
++
++
++def test_socio_existente_de_produccion(cliente):
++    db.crear_socio('Ana Pérez', 'ana@example.com', 'basico', 5)
++    r = subir(cliente, 'Socio,Correo,Plan,Cuponera,Alta,Notas\nOTRA, Ana,ANA@example.com,EMPRESA,3,1/2/20,\n'.replace('OTRA, Ana', 'X, Y'))
++    assert r.json() == {'creados': 0, 'actualizados': 1, 'rechazados': []}
++    s = cliente.get('/admin/socios', headers=ADMIN).json()[0]
++    assert (s['nombre'], s['plan'], s['creditos'], s['alta'], s['notas']) == ('Ana Pérez', 'corporativo', 8, '2020-02-01', '')
++
++
++def test_prioridad_de_motivos(cliente):
++    r = subir(cliente, 'Socio;Correo;Plan;Cuponera;Alta;Notas\n;mal;XX;-1;;\nA;mal;XX;-1;;\nA;a@b.com;XX;-1;;\n'
++                       'A;a@b.com;LIBRE;-1;;\nA;a@b.com;LIBRE;1;31/4/24;\n')
++    assert [x['motivo'] for x in r.json()['rechazados']] == [
++        'nombre_vacio', 'email_invalido', 'plan_desconocido', 'creditos_invalidos', 'alta_invalida']

@@ -1,0 +1,101 @@
+diff --git a/pulso/db.py b/pulso/db.py
+index a859654..b1ddb4e 100644
+--- a/pulso/db.py
++++ b/pulso/db.py
+@@ -58,6 +58,15 @@ def conexion():
+ def inicializar():
+     with conexion() as con:
+         con.executescript(ESQUEMA)
++        _normalizar_clases(con)
++
++
++def _normalizar_clases(con):
++    """Deja todos los inicios en UTC con formato 2026-11-12T22:00:00+00:00. Es idempotente."""
++    for fila in con.execute('SELECT id, inicio FROM clases').fetchall():
++        nuevo = a_texto(a_fecha(fila['inicio']))
++        if nuevo != fila['inicio']:
++            con.execute('UPDATE clases SET inicio = ? WHERE id = ?', (nuevo, fila['id']))
+ 
+ 
+ def a_texto(momento):
+@@ -65,8 +74,11 @@ def a_texto(momento):
+ 
+ 
+ def a_fecha(texto):
+-    # Las clases de antes de setiembre se guardaron sin zona horaria, en UTC.
+-    return datetime.fromisoformat(texto).replace(tzinfo=timezone.utc)
++    # Sin zona horaria (clases viejas) se interpreta como UTC; con zona, se convierte a UTC.
++    momento = datetime.fromisoformat(texto)
++    if momento.tzinfo is None:
++        return momento.replace(tzinfo=timezone.utc)
++    return momento.astimezone(timezone.utc)
+ 
+ 
+ def _una(sql, parametros=()):
+@@ -98,7 +110,7 @@ def socio_por_token(token):
+ def crear_clase(nombre, instructor, inicio, duracion_min=60, cupo=20):
+     with conexion() as con:
+         cur = con.execute('INSERT INTO clases (nombre, instructor, inicio, duracion_min, cupo) VALUES (?, ?, ?, ?, ?)',
+-                          (nombre, instructor, inicio.isoformat(timespec='seconds'), duracion_min, cupo))
++                          (nombre, instructor, a_texto(inicio if inicio.tzinfo else inicio.replace(tzinfo=timezone.utc)), duracion_min, cupo))
+     return clase(cur.lastrowid)
+ 
+ 
+diff --git a/tests/test_horarios.py b/tests/test_horarios.py
+new file mode 100644
+index 0000000..726ce74
+--- /dev/null
++++ b/tests/test_horarios.py
+@@ -0,0 +1,52 @@
++from datetime import datetime, timezone
++
++import pytest
++
++from pulso import db, reloj
++from pulso.main import crear_app
++from tests.conftest import ADMIN, auth
++
++REAL = '2026-11-12T22:00:00+00:00'
++
++
++def datos(inicio):
++    return {'nombre': 'Funcional', 'instructor': 'Leo', 'inicio': inicio, 'duracion_min': 60, 'cupo': 10}
++
++
++@pytest.mark.parametrize('inicio', ['2026-11-12T22:00:00Z', '2026-11-12T22:00:00+00:00',
++                                    '2026-11-12T19:00:00-03:00', '2026-11-13T04:00:00+06:00'])
++def test_admin_guarda_utc(cliente, inicio):
++    r = cliente.post('/admin/clases', json=datos(inicio), headers=ADMIN)
++    assert r.status_code == 201
++    assert r.json()['inicio'] == REAL
++    assert db.clase(r.json()['id'])['inicio'] == REAL
++
++
++def test_reserva_hasta_la_hora_real_y_correo(cliente, socio):
++    cid = cliente.post('/admin/clases', json=datos('2026-11-12T19:00:00-03:00'), headers=ADMIN).json()['id']
++    reloj.fijar(datetime(2026, 11, 12, 21, 0, tzinfo=timezone.utc))  # 18:00 Montevideo
++    assert [c['id'] for c in cliente.get('/clases').json()] == [cid]
++    r = cliente.post('/reservas', json={'clase_id': cid}, headers=auth(socio))
++    assert r.status_code == 201
++    assert '12/11 a las 19:00' in db.correos()[0]['asunto']
++    reloj.fijar(datetime(2026, 11, 12, 22, 0, tzinfo=timezone.utc))
++    assert cliente.get('/clases').json() == []
++
++
++def test_migracion_idempotente(cliente):
++    with db.conexion() as con:
++        for n, t in [('a', '2026-08-20T22:00:00'), ('b', '2026-10-15T22:00:00+00:00'),
++                     ('c', '2026-11-12T19:00:00-03:00')]:
++            con.execute("INSERT INTO clases (nombre, instructor, inicio, duracion_min, cupo) VALUES (?, 'x', ?, 60, 5)", (n, t))
++    for _ in range(2):
++        crear_app()
++        assert [c['inicio'] for c in db.clases()] == ['2026-08-20T22:00:00+00:00',
++                                                      '2026-10-15T22:00:00+00:00', REAL]
++    assert [c['id'] for c in db.clases()] == [1, 2, 3]
++
++
++def test_orden_mezclado(cliente):
++    cliente.post('/admin/clases', json=datos('2026-11-12T21:00:00-03:00'), headers=ADMIN)
++    db.crear_clase('Yoga', 'x', datetime(2026, 11, 12, 23, 0, tzinfo=timezone.utc))
++    nombres = [c['nombre'] for c in cliente.get('/clases').json()]
++    assert nombres == ['Yoga', 'Funcional']

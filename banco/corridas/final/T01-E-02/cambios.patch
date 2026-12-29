@@ -1,0 +1,156 @@
+diff --git a/README.md b/README.md
+index 5e8695a..afd95a0 100644
+--- a/README.md
++++ b/README.md
+@@ -34,5 +34,6 @@ python -m pytest
+ | GET | `/clases/{id}` | Una clase. |
+ | POST | `/admin/clases` | Crea una clase (admin). |
+ | POST | `/reservas` | Reserva una clase: descuenta un crédito y manda el correo de confirmación. |
++| POST | `/reservas/{id}/cancelar` | Cancela una reserva propia. Con 2 horas o más de anticipación devuelve el crédito (`credito_devuelto`). La reserva queda `cancelada`. |
+ | GET | `/reservas` | Reservas del socio, ordenadas por el inicio de la clase. |
+ | GET | `/yo` | Datos del socio y créditos que le quedan. |
+diff --git a/pulso/db.py b/pulso/db.py
+index 59841ac..46523d4 100644
+--- a/pulso/db.py
++++ b/pulso/db.py
+@@ -129,6 +129,14 @@ def reservas_de(socio_id):
+                    'WHERE r.socio_id = ? ORDER BY c.inicio, r.id', (socio_id,))
+ 
+ 
++def cancelar_reserva(reserva_id):
++    """Marca la reserva como cancelada si estaba confirmada. Devuelve True si cambió."""
++    with conexion() as con:
++        cur = con.execute("UPDATE reservas SET estado = 'cancelada' WHERE id = ? AND estado = 'confirmada'",
++                          (reserva_id,))
++    return cur.rowcount == 1
++
++
+ def sumar_creditos(socio_id, cantidad):
+     with conexion() as con:
+         con.execute('UPDATE socios SET creditos = creditos + ? WHERE id = ?', (cantidad, socio_id))
+diff --git a/pulso/main.py b/pulso/main.py
+index 039212d..be419c7 100644
+--- a/pulso/main.py
++++ b/pulso/main.py
+@@ -1,4 +1,5 @@
+ import os
++from datetime import timedelta
+ 
+ from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException
+ from pydantic import AwareDatetime, BaseModel, Field
+@@ -82,6 +83,25 @@ def reservar(datos: NuevaReserva, socio=Depends(socio_actual)):
+     return ver_reserva(reserva)
+ 
+ 
++@router.post('/reservas/{reserva_id}/cancelar')
++def cancelar(reserva_id: int, socio=Depends(socio_actual)):
++    reserva = db.reserva(reserva_id)
++    if reserva is None or reserva['socio_id'] != socio['id']:
++        raise HTTPException(404, 'No existe la reserva')
++    if reserva['estado'] == 'cancelada':
++        raise HTTPException(409, 'La reserva ya está cancelada')
++    inicio = db.a_fecha(db.clase(reserva['clase_id'])['inicio'])
++    ahora = reloj.ahora()
++    if ahora >= inicio:
++        raise HTTPException(409, 'La clase ya empezó')
++    if not db.cancelar_reserva(reserva['id']):
++        raise HTTPException(409, 'La reserva ya está cancelada')
++    devuelto = inicio - ahora >= timedelta(hours=2)
++    if devuelto:
++        db.sumar_creditos(socio['id'], 1)
++    return dict(ver_reserva(db.reserva(reserva['id'])), credito_devuelto=devuelto)
++
++
+ @router.get('/reservas')
+ def mis_reservas(socio=Depends(socio_actual)):
+     return [ver_reserva(r) for r in db.reservas_de(socio['id'])]
+diff --git a/tests/test_cancelar.py b/tests/test_cancelar.py
+new file mode 100644
+index 0000000..51d5097
+--- /dev/null
++++ b/tests/test_cancelar.py
+@@ -0,0 +1,84 @@
++from datetime import timedelta
++
++from conftest import AHORA, auth
++from pulso import db
++
++
++def reservar(cliente, socio, **kw):
++    clase = db.crear_clase('Yoga', 'Sofía', **kw)
++    r = cliente.post('/reservas', json={'clase_id': clase['id']}, headers=auth(socio))
++    assert r.status_code == 201
++    return clase, r.json()['id']
++
++
++def creditos(cliente, socio):
++    return cliente.get('/yo', headers=auth(socio)).json()['creditos']
++
++
++def test_cancela_con_anticipacion_devuelve_credito(cliente, socio):
++    clase, rid = reservar(cliente, socio, inicio=AHORA + timedelta(hours=3))
++    r = cliente.post(f'/reservas/{rid}/cancelar', headers=auth(socio))
++    assert r.status_code == 200
++    assert r.json() == {'id': rid, 'clase_id': clase['id'], 'estado': 'cancelada',
++                        'creada': '2026-11-10T15:00:00+00:00', 'credito_devuelto': True}
++    assert creditos(cliente, socio) == 8
++    assert cliente.get(f"/clases/{clase['id']}").json()['lugares_libres'] == 20
++
++
++def test_justo_dos_horas_devuelve(cliente, socio):
++    _, rid = reservar(cliente, socio, inicio=AHORA + timedelta(hours=2))
++    assert cliente.post(f'/reservas/{rid}/cancelar', headers=auth(socio)).json()['credito_devuelto'] is True
++
++
++def test_menos_de_dos_horas_no_devuelve(cliente, socio):
++    _, rid = reservar(cliente, socio, inicio=AHORA + timedelta(hours=1, minutes=59))
++    r = cliente.post(f'/reservas/{rid}/cancelar', headers=auth(socio))
++    assert r.status_code == 200
++    assert r.json()['credito_devuelto'] is False
++    assert creditos(cliente, socio) == 7
++
++
++def test_no_cancela_dos_veces(cliente, socio):
++    _, rid = reservar(cliente, socio, inicio=AHORA + timedelta(hours=5))
++    cliente.post(f'/reservas/{rid}/cancelar', headers=auth(socio))
++    assert cliente.post(f'/reservas/{rid}/cancelar', headers=auth(socio)).status_code == 409
++    assert creditos(cliente, socio) == 8
++
++
++def test_no_cancela_clase_empezada(cliente, socio):
++    clase = db.crear_clase('Yoga', 'Sofía', AHORA - timedelta(minutes=1))
++    res = db.crear_reserva(socio['id'], clase['id'], AHORA - timedelta(hours=2))
++    assert cliente.post(f"/reservas/{res['id']}/cancelar", headers=auth(socio)).status_code == 409
++    clase = db.crear_clase('Spinning', 'Leo', AHORA)
++    res = db.crear_reserva(socio['id'], clase['id'], AHORA - timedelta(hours=2))
++    assert cliente.post(f"/reservas/{res['id']}/cancelar", headers=auth(socio)).status_code == 409
++    assert db.reserva(res['id'])['estado'] == 'confirmada'
++
++
++def test_ajena_o_inexistente_es_404(cliente, socio):
++    otro = db.crear_socio('Juan Gómez', 'juan@example.com')
++    _, rid = reservar(cliente, socio, inicio=AHORA + timedelta(hours=5))
++    assert cliente.post(f'/reservas/{rid}/cancelar', headers=auth(otro)).status_code == 404
++    assert cliente.post('/reservas/999/cancelar', headers=auth(socio)).status_code == 404
++    assert db.reserva(rid)['estado'] == 'confirmada'
++
++
++def test_sin_token(cliente):
++    assert cliente.post('/reservas/1/cancelar').status_code == 401
++
++
++def test_sigue_en_listado_y_se_puede_reservar_de_nuevo(cliente, socio):
++    clase, rid = reservar(cliente, socio, inicio=AHORA + timedelta(hours=5), cupo=1)
++    cliente.post(f'/reservas/{rid}/cancelar', headers=auth(socio))
++    lista = cliente.get('/reservas', headers=auth(socio)).json()
++    assert [(r['id'], r['estado']) for r in lista] == [(rid, 'cancelada')]
++    assert cliente.post('/reservas', json={'clase_id': clase['id']}, headers=auth(socio)).status_code == 201
++    assert len(cliente.get('/reservas', headers=auth(socio)).json()) == 2
++
++
++def test_otro_socio_toma_el_lugar(cliente, socio):
++    clase, rid = reservar(cliente, socio, inicio=AHORA + timedelta(hours=5), cupo=1)
++    otro = db.crear_socio('Juan Gómez', 'juan@example.com')
++    assert cliente.post('/reservas', json={'clase_id': clase['id']}, headers=auth(otro)).status_code == 409
++    cliente.post(f'/reservas/{rid}/cancelar', headers=auth(socio))
++    assert cliente.post('/reservas', json={'clase_id': clase['id']}, headers=auth(otro)).status_code == 201

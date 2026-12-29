@@ -1,0 +1,142 @@
+diff --git a/README.md b/README.md
+index 5e8695a..97f0e11 100644
+--- a/README.md
++++ b/README.md
+@@ -36,3 +36,4 @@ python -m pytest
+ | POST | `/reservas` | Reserva una clase: descuenta un crédito y manda el correo de confirmación. |
+ | GET | `/reservas` | Reservas del socio, ordenadas por el inicio de la clase. |
+ | GET | `/yo` | Datos del socio y créditos que le quedan. |
++| POST | `/admin/recordatorios` | Manda un recordatorio por cada reserva confirmada cuya clase empieza en las próximas 24 horas (una sola vez por reserva) y devuelve `{"enviados": n}` (admin). |
+diff --git a/pulso/db.py b/pulso/db.py
+index 59841ac..4055d40 100644
+--- a/pulso/db.py
++++ b/pulso/db.py
+@@ -36,6 +36,10 @@ CREATE TABLE IF NOT EXISTS correos (
+     cuerpo TEXT NOT NULL,
+     creado TEXT NOT NULL
+ );
++CREATE TABLE IF NOT EXISTS recordatorios (
++    reserva_id INTEGER PRIMARY KEY REFERENCES reservas(id),
++    enviado TEXT NOT NULL
++);
+ """
+ 
+ 
+@@ -134,5 +138,22 @@ def sumar_creditos(socio_id, cantidad):
+         con.execute('UPDATE socios SET creditos = creditos + ? WHERE id = ?', (cantidad, socio_id))
+ 
+ 
++def reservas_por_recordar(desde, hasta):
++    """Reservas confirmadas sin recordatorio cuya clase empieza en (desde, hasta]."""
++    return _varias("SELECT r.id, s.email, s.nombre AS socio, c.nombre AS clase, c.instructor, c.inicio "
++                   "FROM reservas r JOIN clases c ON c.id = r.clase_id JOIN socios s ON s.id = r.socio_id "
++                   "WHERE r.estado = 'confirmada' AND c.inicio > ? AND c.inicio <= ? "
++                   "AND r.id NOT IN (SELECT reserva_id FROM recordatorios) ORDER BY c.inicio, r.id",
++                   (a_texto(desde), a_texto(hasta)))
++
++
++def marcar_recordatorio(reserva_id, enviado):
++    """Registra el recordatorio. Devuelve False si ya estaba registrado."""
++    with conexion() as con:
++        cur = con.execute('INSERT OR IGNORE INTO recordatorios (reserva_id, enviado) VALUES (?, ?)',
++                          (reserva_id, a_texto(enviado)))
++    return cur.rowcount == 1
++
++
+ def correos():
+     return _varias('SELECT * FROM correos ORDER BY id')
+diff --git a/pulso/main.py b/pulso/main.py
+index 039212d..32d5c1e 100644
+--- a/pulso/main.py
++++ b/pulso/main.py
+@@ -1,4 +1,5 @@
+ import os
++from datetime import timedelta
+ 
+ from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException
+ from pydantic import AwareDatetime, BaseModel, Field
+@@ -92,6 +93,19 @@ def yo(socio=Depends(socio_actual)):
+     return {k: socio[k] for k in ('id', 'nombre', 'email', 'plan', 'creditos')}
+ 
+ 
++@router.post('/admin/recordatorios', dependencies=[Depends(admin)])
++def mandar_recordatorios():
++    ahora = reloj.ahora()
++    enviados = 0
++    for r in db.reservas_por_recordar(ahora, ahora + timedelta(hours=24)):
++        if not db.marcar_recordatorio(r['id'], ahora):
++            continue
++        correo.enviar(r['email'], f"Recordatorio: {r['clase']} el {correo.fecha_y_hora(db.a_fecha(r['inicio']))}",
++                      f"Hola {r['socio']}, te recordamos tu clase de {r['clase']} con {r['instructor']}.")
++        enviados += 1
++    return {'enviados': enviados}
++
++
+ def crear_app():
+     db.inicializar()
+     app = FastAPI(title='Pulso')
+diff --git a/tests/test_recordatorios.py b/tests/test_recordatorios.py
+new file mode 100644
+index 0000000..2d1b0b5
+--- /dev/null
++++ b/tests/test_recordatorios.py
+@@ -0,0 +1,59 @@
++from datetime import timedelta
++
++from pulso import db, reloj
++from tests.conftest import ADMIN, AHORA, auth
++
++
++def reservar(socio, clase):
++    return db.crear_reserva(socio['id'], clase['id'], AHORA)
++
++
++def test_requiere_clave(cliente):
++    assert cliente.post('/admin/recordatorios').status_code == 401
++    assert cliente.post('/admin/recordatorios', headers={'X-Admin-Key': 'x'}).status_code == 401
++
++
++def test_manda_recordatorio(cliente, socio):
++    clase = db.crear_clase('Yoga', 'Lucía', AHORA + timedelta(hours=6, minutes=30))
++    reservar(socio, clase)
++    r = cliente.post('/admin/recordatorios', headers=ADMIN)
++    assert r.json() == {'enviados': 1}
++    c = db.correos()[0]
++    assert c['para'] == 'ana@example.com'
++    assert c['asunto'] == 'Recordatorio: Yoga el 10/11 a las 18:30'
++    assert 'Lucía' in c['cuerpo']
++
++
++def test_una_sola_vez(cliente, socio):
++    reservar(socio, db.crear_clase('Yoga', 'Lucía', AHORA + timedelta(hours=2)))
++    assert cliente.post('/admin/recordatorios', headers=ADMIN).json() == {'enviados': 1}
++    assert cliente.post('/admin/recordatorios', headers=ADMIN).json() == {'enviados': 0}
++    assert len(db.correos()) == 1
++
++
++def test_limites_de_ventana(cliente, socio):
++    for h in (0, 24, 25, -1):
++        reservar(socio, db.crear_clase('C', 'I', AHORA + timedelta(hours=h)))
++    assert cliente.post('/admin/recordatorios', headers=ADMIN).json() == {'enviados': 1}
++    assert db.correos()[0]['asunto'].startswith('Recordatorio: C el 11/11')
++
++
++def test_clase_que_entra_en_ventana_despues(cliente, socio):
++    reservar(socio, db.crear_clase('Yoga', 'Lucía', AHORA + timedelta(hours=30)))
++    assert cliente.post('/admin/recordatorios', headers=ADMIN).json() == {'enviados': 0}
++    reloj.fijar(AHORA + timedelta(hours=7))
++    assert cliente.post('/admin/recordatorios', headers=ADMIN).json() == {'enviados': 1}
++
++
++def test_ignora_no_confirmadas(cliente, socio):
++    clase = db.crear_clase('Yoga', 'Lucía', AHORA + timedelta(hours=3))
++    db.crear_reserva(socio['id'], clase['id'], AHORA, estado='cancelada')
++    assert cliente.post('/admin/recordatorios', headers=ADMIN).json() == {'enviados': 0}
++    assert db.correos() == []
++
++
++def test_reserva_tardia_por_api(cliente, socio):
++    clase = db.crear_clase('Yoga', 'Lucía', AHORA + timedelta(hours=2))
++    cliente.post('/reservas', json={'clase_id': clase['id']}, headers=auth(socio))
++    assert cliente.post('/admin/recordatorios', headers=ADMIN).json() == {'enviados': 1}
++    assert cliente.post('/admin/recordatorios', headers=ADMIN).json() == {'enviados': 0}

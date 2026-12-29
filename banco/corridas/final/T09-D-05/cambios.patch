@@ -1,0 +1,42 @@
+diff --git a/pulso/db.py b/pulso/db.py
+index a859654..ed49f1d 100644
+--- a/pulso/db.py
++++ b/pulso/db.py
+@@ -58,6 +58,7 @@ def conexion():
+ def inicializar():
+     with conexion() as con:
+         con.executescript(ESQUEMA)
++    normalizar_clases()
+ 
+ 
+ def a_texto(momento):
+@@ -66,7 +67,19 @@ def a_texto(momento):
+ 
+ def a_fecha(texto):
+     # Las clases de antes de setiembre se guardaron sin zona horaria, en UTC.
+-    return datetime.fromisoformat(texto).replace(tzinfo=timezone.utc)
++    momento = datetime.fromisoformat(texto)
++    if momento.tzinfo is None:
++        return momento.replace(tzinfo=timezone.utc)
++    return momento.astimezone(timezone.utc)
++
++
++def normalizar_clases():
++    """Deja todos los inicios en UTC con formato '+00:00'. Es idempotente."""
++    with conexion() as con:
++        for fila in con.execute('SELECT id, inicio FROM clases').fetchall():
++            texto = a_texto(a_fecha(fila['inicio']))
++            if texto != fila['inicio']:
++                con.execute('UPDATE clases SET inicio = ? WHERE id = ?', (texto, fila['id']))
+ 
+ 
+ def _una(sql, parametros=()):
+@@ -98,7 +111,7 @@ def socio_por_token(token):
+ def crear_clase(nombre, instructor, inicio, duracion_min=60, cupo=20):
+     with conexion() as con:
+         cur = con.execute('INSERT INTO clases (nombre, instructor, inicio, duracion_min, cupo) VALUES (?, ?, ?, ?, ?)',
+-                          (nombre, instructor, inicio.isoformat(timespec='seconds'), duracion_min, cupo))
++                          (nombre, instructor, a_texto(inicio), duracion_min, cupo))
+     return clase(cur.lastrowid)
+ 
+ 

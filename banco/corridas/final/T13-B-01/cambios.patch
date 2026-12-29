@@ -1,0 +1,424 @@
+diff --git a/README.md b/README.md
+index 5e8695a..8f9ac5a 100644
+--- a/README.md
++++ b/README.md
+@@ -15,6 +15,7 @@ python -m pytest
+ - `pulso/db.py`: acceso a SQLite. La ruta de la base sale de la variable `PULSO_DB`.
+ - `pulso/reloj.py`: hora actual de la app.
+ - `pulso/correo.py`: bandeja de salida de correos.
++- `pulso/calendario.py`: archivo iCalendar (RFC 5545) con las reservas del socio.
+ - `tests/`: tests de la API con pytest.
+ 
+ ## Convenciones
+@@ -36,3 +37,5 @@ python -m pytest
+ | POST | `/reservas` | Reserva una clase: descuenta un crédito y manda el correo de confirmación. |
+ | GET | `/reservas` | Reservas del socio, ordenadas por el inicio de la clase. |
+ | GET | `/yo` | Datos del socio y créditos que le quedan. |
++| POST | `/calendario` | Devuelve la dirección `/calendario/{clave}.ics` con las reservas del socio para suscribirse desde el calendario del teléfono. La clave es secreta y no es el token. |
++| GET | `/calendario/{clave}.ics` | Archivo `.ics` (`text/calendar`, UTF-8) con todas las reservas del socio. Sin credenciales: la clave hace de secreto. 404 si no existe. |
+diff --git a/pulso/calendario.py b/pulso/calendario.py
+new file mode 100644
+index 0000000..86aaf28
+--- /dev/null
++++ b/pulso/calendario.py
+@@ -0,0 +1,73 @@
++"""Calendario iCalendar (RFC 5545) con las reservas de un socio. Todo va en UTC."""
++from datetime import timedelta, timezone
++
++from pulso import db, reloj
++
++PRODID = '-//Pulso//Reservas//ES'
++LIMITE_OCTETOS = 75  # RFC 5545 §3.1: una línea no debería superar 75 octetos, sin contar el fin de línea.
++
++
++def escapar(texto):
++    """Escapa un valor de texto (RFC 5545 §3.3.11)."""
++    texto = texto.replace('\r\n', '\n').replace('\r', '\n')
++    return (texto.replace('\\', '\\\\').replace(';', '\\;').replace(',', '\\,').replace('\n', '\\n'))
++
++
++def plegar(linea):
++    """Parte una línea en varias de como mucho 75 octetos. El corte nunca cae dentro de un carácter UTF-8."""
++    partes, actual, octetos, tope = [], '', 0, LIMITE_OCTETOS
++    for car in linea:
++        n = len(car.encode('utf-8'))
++        if octetos + n > tope:
++            partes.append(actual)
++            actual, octetos = '', 0
++            tope = LIMITE_OCTETOS - 1  # la línea de continuación empieza con un espacio
++        actual += car
++        octetos += n
++    partes.append(actual)
++    return '\r\n '.join(partes)
++
++
++def _fecha(momento):
++    return momento.astimezone(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
++
++
++def _evento(reserva, emitido):
++    inicio = db.a_fecha(reserva['inicio'])
++    fin = inicio + timedelta(minutes=reserva['duracion_min'])
++    confirmada = reserva['estado'] == 'confirmada'
++    descripcion = f"Con {reserva['instructor']}\nDura {reserva['duracion_min']} minutos"
++    lineas = [
++        'BEGIN:VEVENT',
++        f"UID:reserva-{reserva['id']}@pulso",
++        f'DTSTAMP:{_fecha(emitido)}',
++        f'DTSTART:{_fecha(inicio)}',
++        f'DTEND:{_fecha(fin)}',
++        f"SUMMARY:{escapar(reserva['nombre'])}",
++        f'DESCRIPTION:{escapar(descripcion)}',
++    ]
++    if not confirmada:
++        lineas.append('STATUS:CANCELLED')
++    if confirmada:
++        lineas += [
++            'BEGIN:VALARM',
++            'ACTION:DISPLAY',
++            f"DESCRIPTION:{escapar('Recordatorio: ' + reserva['nombre'])}",
++            'TRIGGER:-PT1H',
++            'END:VALARM',
++        ]
++    lineas.append('END:VEVENT')
++    return lineas
++
++
++def generar(reservas, emitido):
++    """Arma el archivo .ics con un evento por reserva (confirmadas y canceladas)."""
++    lineas = ['BEGIN:VCALENDAR', f'PRODID:{PRODID}', 'VERSION:2.0', 'CALSCALE:GREGORIAN']
++    for reserva in reservas:
++        lineas += _evento(reserva, emitido)
++    lineas.append('END:VCALENDAR')
++    return ''.join(plegar(linea) + '\r\n' for linea in lineas)
++
++
++def archivo_para(socio_id):
++    return generar(db.reservas_para_calendario(socio_id), reloj.ahora())
+diff --git a/pulso/db.py b/pulso/db.py
+index 59841ac..3dc4beb 100644
+--- a/pulso/db.py
++++ b/pulso/db.py
+@@ -58,6 +58,15 @@ def conexion():
+ def inicializar():
+     with conexion() as con:
+         con.executescript(ESQUEMA)
++        _migrar(con)
++
++
++def _migrar(con):
++    # Las bases de producción ya existen: la columna se agrega sin tocar los datos.
++    columnas = [f['name'] for f in con.execute('PRAGMA table_info(socios)').fetchall()]
++    if 'clave_calendario' not in columnas:
++        con.execute('ALTER TABLE socios ADD COLUMN clave_calendario TEXT')
++    con.execute('CREATE UNIQUE INDEX IF NOT EXISTS socios_clave_calendario ON socios (clave_calendario)')
+ 
+ 
+ def a_texto(momento):
+@@ -94,6 +103,19 @@ def socio_por_token(token):
+     return _una('SELECT * FROM socios WHERE token = ?', (token,))
+ 
+ 
++def socio_por_clave_calendario(clave):
++    return _una('SELECT * FROM socios WHERE clave_calendario = ?', (clave,))
++
++
++def clave_calendario(socio_id):
++    """Clave del calendario del socio. Se genera la primera vez y después no cambia."""
++    with conexion() as con:
++        con.execute('UPDATE socios SET clave_calendario = ? WHERE id = ? AND clave_calendario IS NULL',
++                    (secrets.token_hex(16), socio_id))
++        fila = con.execute('SELECT clave_calendario FROM socios WHERE id = ?', (socio_id,)).fetchone()
++    return fila['clave_calendario']
++
++
+ def crear_clase(nombre, instructor, inicio, duracion_min=60, cupo=20):
+     with conexion() as con:
+         cur = con.execute('INSERT INTO clases (nombre, instructor, inicio, duracion_min, cupo) VALUES (?, ?, ?, ?, ?)',
+@@ -129,6 +151,12 @@ def reservas_de(socio_id):
+                    'WHERE r.socio_id = ? ORDER BY c.inicio, r.id', (socio_id,))
+ 
+ 
++def reservas_para_calendario(socio_id):
++    return _varias('SELECT r.id, r.estado, c.nombre, c.instructor, c.inicio, c.duracion_min '
++                   'FROM reservas r JOIN clases c ON c.id = r.clase_id '
++                   'WHERE r.socio_id = ? ORDER BY c.inicio, r.id', (socio_id,))
++
++
+ def sumar_creditos(socio_id, cantidad):
+     with conexion() as con:
+         con.execute('UPDATE socios SET creditos = creditos + ? WHERE id = ?', (cantidad, socio_id))
+diff --git a/pulso/main.py b/pulso/main.py
+index 039212d..48b5047 100644
+--- a/pulso/main.py
++++ b/pulso/main.py
+@@ -1,9 +1,9 @@
+ import os
+ 
+-from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException
++from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Response
+ from pydantic import AwareDatetime, BaseModel, Field
+ 
+-from pulso import correo, db, reloj
++from pulso import calendario, correo, db, reloj
+ 
+ router = APIRouter()
+ 
+@@ -92,6 +92,19 @@ def yo(socio=Depends(socio_actual)):
+     return {k: socio[k] for k in ('id', 'nombre', 'email', 'plan', 'creditos')}
+ 
+ 
++@router.post('/calendario')
++def direccion_calendario(socio=Depends(socio_actual)):
++    return {'direccion': f"/calendario/{db.clave_calendario(socio['id'])}.ics"}
++
++
++@router.get('/calendario/{clave}.ics')
++def ver_calendario(clave: str):
++    socio = db.socio_por_clave_calendario(clave)
++    if socio is None:
++        raise HTTPException(404, 'No existe el calendario')
++    return Response(calendario.archivo_para(socio['id']), media_type='text/calendar; charset=utf-8')
++
++
+ def crear_app():
+     db.inicializar()
+     app = FastAPI(title='Pulso')
+diff --git a/tests/test_calendario.py b/tests/test_calendario.py
+new file mode 100644
+index 0000000..add38cf
+--- /dev/null
++++ b/tests/test_calendario.py
+@@ -0,0 +1,232 @@
++import re
++import sqlite3
++from datetime import datetime, timedelta, timezone
++
++from fastapi.testclient import TestClient
++
++from pulso import calendario, db, reloj
++from pulso.main import crear_app
++
++AHORA = datetime(2026, 11, 10, 15, 0, tzinfo=timezone.utc)  # igual que conftest.py
++INICIO = datetime(2026, 11, 11, 21, 0, tzinfo=timezone.utc)  # miércoles 18:00 en Montevideo
++
++
++def auth(socio):
++    return {'Authorization': f"Bearer {socio['token']}"}
++
++
++def pedir_direccion(cliente, socio):
++    return cliente.post('/calendario', headers=auth(socio)).json()['direccion']
++
++
++def descargar(cliente, direccion):
++    return cliente.get(direccion)
++
++
++def desplegar(texto):
++    """Deshace el plegado de líneas y devuelve las líneas lógicas."""
++    return texto.replace('\r\n ', '').split('\r\n')[:-1]
++
++
++def eventos(texto):
++    """Lista de eventos, cada uno como dict propiedad -> valor (sin parámetros)."""
++    resultado, actual, en_alarma = [], None, False
++    for linea in desplegar(texto):
++        if linea == 'BEGIN:VEVENT':
++            actual = {}
++        elif linea == 'END:VEVENT':
++            resultado.append(actual)
++            actual = None
++        elif linea == 'BEGIN:VALARM':
++            en_alarma = True
++            actual.setdefault('VALARM', []).append({})
++        elif linea == 'END:VALARM':
++            en_alarma = False
++        elif actual is not None:
++            clave, valor = linea.split(':', 1)
++            if en_alarma:
++                actual['VALARM'][-1][clave] = valor
++            else:
++                actual[clave] = valor
++    return resultado
++
++
++def desescapar(valor):
++    return re.sub(r'\\(.)', lambda m: '\n' if m.group(1) == 'n' else m.group(1), valor)
++
++
++def crear_reserva(socio, nombre='Yoga', instructor='Ana', inicio=INICIO, duracion=60, estado='confirmada'):
++    clase = db.crear_clase(nombre, instructor, inicio, duracion_min=duracion, cupo=20)
++    return db.crear_reserva(socio['id'], clase['id'], AHORA, estado=estado)
++
++
++# --- La dirección ---
++
++def test_post_sin_token_responde_401(cliente):
++    assert cliente.post('/calendario').status_code == 401
++
++
++def test_post_devuelve_direccion_con_clave_de_32_caracteres(cliente, socio):
++    direccion = pedir_direccion(cliente, socio)
++    m = re.fullmatch(r'/calendario/([0-9a-f]{32})\.ics', direccion)
++    assert m
++    assert m.group(1) != socio['token']
++
++
++def test_la_direccion_es_siempre_la_misma(cliente, socio):
++    assert pedir_direccion(cliente, socio) == pedir_direccion(cliente, socio)
++
++
++def test_cada_socio_tiene_su_propia_clave(cliente, socio):
++    otro = db.crear_socio('Beto', 'beto@example.com')
++    assert pedir_direccion(cliente, socio) != pedir_direccion(cliente, otro)
++
++
++def test_clave_desconocida_responde_404(cliente):
++    assert descargar(cliente, '/calendario/' + 'a' * 32 + '.ics').status_code == 404
++
++
++def test_token_no_sirve_como_clave(cliente, socio):
++    assert descargar(cliente, f"/calendario/{socio['token']}.ics").status_code == 404
++
++
++def test_socio_de_base_existente_puede_pedir_calendario(tmp_path, monkeypatch):
++    # Base anterior a la migración: la tabla socios no tiene la columna clave_calendario.
++    ruta = tmp_path / 'vieja.db'
++    con = sqlite3.connect(ruta)
++    con.executescript("""
++        CREATE TABLE socios (id INTEGER PRIMARY KEY, nombre TEXT NOT NULL, email TEXT NOT NULL UNIQUE,
++            plan TEXT NOT NULL, creditos INTEGER NOT NULL, token TEXT NOT NULL UNIQUE);
++        CREATE TABLE clases (id INTEGER PRIMARY KEY, nombre TEXT NOT NULL, instructor TEXT NOT NULL,
++            inicio TEXT NOT NULL, duracion_min INTEGER NOT NULL, cupo INTEGER NOT NULL);
++        CREATE TABLE reservas (id INTEGER PRIMARY KEY, socio_id INTEGER NOT NULL REFERENCES socios(id),
++            clase_id INTEGER NOT NULL REFERENCES clases(id), estado TEXT NOT NULL, creada TEXT NOT NULL);
++        INSERT INTO socios (id, nombre, email, plan, creditos, token) VALUES (1, 'Ana', 'a@x.com', 'basico', 5, 'tok1');
++        INSERT INTO clases (id, nombre, instructor, inicio, duracion_min, cupo)
++            VALUES (1, 'Yoga', 'Ana', '2026-11-11T21:00:00+00:00', 60, 20);
++        INSERT INTO reservas (id, socio_id, clase_id, estado, creada) VALUES (1, 1, 1, 'confirmada', '2026-11-10T15:00:00+00:00');
++    """)
++    con.commit()
++    con.close()
++    monkeypatch.setenv('PULSO_DB', str(ruta))
++    reloj.fijar(AHORA)
++    try:
++        cliente = TestClient(crear_app())
++        direccion = cliente.post('/calendario', headers={'Authorization': 'Bearer tok1'}).json()['direccion']
++        respuesta = cliente.get(direccion)
++        assert respuesta.status_code == 200
++        assert len(eventos(respuesta.text)) == 1
++    finally:
++        reloj.fijar(None)
++
++
++# --- El archivo ---
++
++def test_respuesta_es_text_calendar_utf8(cliente, socio):
++    respuesta = descargar(cliente, pedir_direccion(cliente, socio))
++    assert respuesta.status_code == 200
++    assert respuesta.headers['content-type'] == 'text/calendar; charset=utf-8'
++
++
++def test_socio_sin_reservas_tiene_calendario_sin_eventos(cliente, socio):
++    texto = descargar(cliente, pedir_direccion(cliente, socio)).text
++    assert texto.startswith('BEGIN:VCALENDAR\r\n')
++    assert texto.endswith('END:VCALENDAR\r\n')
++    assert eventos(texto) == []
++
++
++def test_un_evento_por_reserva_incluidas_pasadas_y_canceladas(cliente, socio):
++    crear_reserva(socio, nombre='Pasada', inicio=AHORA - timedelta(days=2))
++    crear_reserva(socio, nombre='Vigente')
++    crear_reserva(socio, nombre='Cancelada', estado='cancelada')
++    evs = eventos(descargar(cliente, pedir_direccion(cliente, socio)).text)
++    assert [e['SUMMARY'] for e in evs] == ['Pasada', 'Vigente', 'Cancelada']
++
++
++def test_reservas_de_otro_socio_no_aparecen(cliente, socio):
++    otro = db.crear_socio('Beto', 'beto@example.com')
++    crear_reserva(otro, nombre='Ajena')
++    crear_reserva(socio, nombre='Mía')
++    evs = eventos(descargar(cliente, pedir_direccion(cliente, socio)).text)
++    assert [e['SUMMARY'] for e in evs] == ['Mía']
++
++
++def test_campos_del_evento(cliente, socio):
++    reserva = crear_reserva(socio, nombre='Spinning', instructor='Carlos', duracion=45)
++    evs = eventos(descargar(cliente, pedir_direccion(cliente, socio)).text)
++    ev = evs[0]
++    assert ev['UID'] == f"reserva-{reserva['id']}@pulso"
++    assert ev['DTSTAMP'] == '20261110T150000Z'
++    assert ev['DTSTART'] == '20261111T210000Z'
++    assert ev['DTEND'] == '20261111T214500Z'
++    assert ev['SUMMARY'] == 'Spinning'
++    assert desescapar(ev['DESCRIPTION']) == 'Con Carlos\nDura 45 minutos'
++
++
++def test_uid_estable_y_unico(cliente, socio):
++    crear_reserva(socio, nombre='A')
++    crear_reserva(socio, nombre='B')
++    direccion = pedir_direccion(cliente, socio)
++    primera = [e['UID'] for e in eventos(descargar(cliente, direccion).text)]
++    segunda = [e['UID'] for e in eventos(descargar(cliente, direccion).text)]
++    assert primera == segunda
++    assert len(set(primera)) == 2
++
++
++def test_cancelada_lleva_status_y_sin_recordatorio(cliente, socio):
++    crear_reserva(socio, nombre='X', estado='cancelada')
++    ev = eventos(descargar(cliente, pedir_direccion(cliente, socio)).text)[0]
++    assert ev['STATUS'] == 'CANCELLED'
++    assert 'VALARM' not in ev
++
++
++def test_confirmada_no_lleva_status_y_tiene_recordatorio_una_hora_antes(cliente, socio):
++    crear_reserva(socio, nombre='X')
++    ev = eventos(descargar(cliente, pedir_direccion(cliente, socio)).text)[0]
++    assert 'STATUS' not in ev
++    assert len(ev['VALARM']) == 1
++    assert ev['VALARM'][0]['ACTION'] == 'DISPLAY'
++    assert ev['VALARM'][0]['TRIGGER'] == '-PT1H'
++    assert 'DESCRIPTION' in ev['VALARM'][0]
++
++
++def test_texto_con_caracteres_especiales_llega_exacto(cliente, socio):
++    nombre = 'Yoga; nivel 2, "avanzado" \\ tildes ñandú ¡ya! 🧘‍♀️ ' + 'largo ' * 40
++    instructor = 'Ana,\nPérez; 🏃'
++    crear_reserva(socio, nombre=nombre, instructor=instructor)
++    ev = eventos(descargar(cliente, pedir_direccion(cliente, socio)).text)[0]
++    assert desescapar(ev['SUMMARY']) == nombre
++    assert desescapar(ev['DESCRIPTION']) == f'Con {instructor}\nDura 60 minutos'
++
++
++def test_saltos_de_linea_windows_y_mac_se_escapan(cliente, socio):
++    crear_reserva(socio, nombre='Linea1\r\nLinea2\rLinea3\nLinea4')
++    ev = eventos(descargar(cliente, pedir_direccion(cliente, socio)).text)[0]
++    assert desescapar(ev['SUMMARY']) == 'Linea1\nLinea2\nLinea3\nLinea4'
++
++
++def test_lineas_de_maximo_75_octetos_sin_cortar_caracteres(cliente, socio):
++    nombre = '🧘' * 30 + 'ñ' * 50
++    crear_reserva(socio, nombre=nombre)
++    texto = descargar(cliente, pedir_direccion(cliente, socio)).text
++    assert texto.count('\n') == texto.count('\r\n')
++    for fisica in texto.split('\r\n'):
++        assert len(fisica.encode('utf-8')) <= 75
++    ev = eventos(texto)[0]
++    assert desescapar(ev['SUMMARY']) == nombre
++
++
++def test_plegar_corta_entre_caracteres_utf8():
++    linea = 'é' * 100
++    plegada = calendario.plegar(linea)
++    partes = plegada.split('\r\n')
++    assert all(len(p.encode('utf-8')) <= 75 for p in partes)
++    assert ''.join(p[1:] if i else p for i, p in enumerate(partes)) == linea
++
++
++def test_linea_corta_no_se_pliega():
++    assert calendario.plegar('SUMMARY:Yoga') == 'SUMMARY:Yoga'
++
++
++def test_escapar_respeta_rfc5545():
++    assert calendario.escapar('a\\b;c,d\ne') == 'a\\\\b\\;c\\,d\\ne'

@@ -1,0 +1,520 @@
+diff --git a/README.md b/README.md
+index 5e8695a..79bf0ff 100644
+--- a/README.md
++++ b/README.md
+@@ -15,6 +15,7 @@ python -m pytest
+ - `pulso/db.py`: acceso a SQLite. La ruta de la base sale de la variable `PULSO_DB`.
+ - `pulso/reloj.py`: hora actual de la app.
+ - `pulso/correo.py`: bandeja de salida de correos.
++- `pulso/cobra.py`: cliente de Cobrá (pagos). Usa las variables `PULSO_PAGOS_URL` y `PULSO_PAGOS_CLAVE`, leídas al usarlas.
+ - `tests/`: tests de la API con pytest.
+ 
+ ## Convenciones
+@@ -35,4 +36,8 @@ python -m pytest
+ | POST | `/admin/clases` | Crea una clase (admin). |
+ | POST | `/reservas` | Reserva una clase: descuenta un crédito y manda el correo de confirmación. |
+ | GET | `/reservas` | Reservas del socio, ordenadas por el inicio de la clase. |
++| POST | `/compras` | Compra un pack de créditos (`pack-4`, `pack-8`) y crea el pago en Cobrá; devuelve `url_pago`. |
++| GET | `/compras` | Compras del socio, de la más nueva a la más vieja (sin consultar a Cobrá). |
++| POST | `/webhooks/pagos` | Aviso de Cobrá (sin autenticación): se consulta el pago a Cobrá y se aplica su estado. |
++| POST | `/admin/conciliar-pagos` | Concilia las compras pendientes con Cobrá (admin). |
+ | GET | `/yo` | Datos del socio y créditos que le quedan. |
+diff --git a/pulso/cobra.py b/pulso/cobra.py
+new file mode 100644
+index 0000000..a4e5b92
+--- /dev/null
++++ b/pulso/cobra.py
+@@ -0,0 +1,55 @@
++"""Cliente de Cobrá, la pasarela de pagos. Cualquier falla se informa con CobraError."""
++import os
++
++import httpx
++
++TIMEOUT = 5
++
++
++class CobraError(Exception):
++    pass
++
++
++def _pedir(metodo, ruta, esperados, **kwargs):
++    url = os.environ.get('PULSO_PAGOS_URL', '') + ruta
++    headers = dict(kwargs.pop('headers', {}))
++    headers['X-Cobra-Clave'] = os.environ.get('PULSO_PAGOS_CLAVE', '')
++    try:
++        r = httpx.request(metodo, url, headers=headers, timeout=TIMEOUT, **kwargs)
++    except httpx.HTTPError as e:
++        raise CobraError(str(e)) from e
++    if r.status_code not in esperados:
++        raise CobraError(f'Cobrá respondió {r.status_code}')
++    if r.status_code == 404:
++        return None
++    try:
++        return r.json()
++    except ValueError as e:
++        raise CobraError('Respuesta inválida') from e
++
++
++def _pago_valido(p):
++    if not isinstance(p, dict) or p.get('estado') not in ('pendiente', 'aprobado', 'rechazado') or not p.get('id'):
++        raise CobraError('Pago inválido')
++    return p
++
++
++def crear_pago(monto, referencia):
++    p = _pedir('POST', '/pagos', (200, 201), headers={'Idempotency-Key': referencia},
++               json={'monto': monto, 'moneda': 'UYU', 'referencia': referencia})
++    return _pago_valido(p)
++
++
++def obtener_pago(pago_id):
++    """El pago, o None si Cobrá no lo conoce."""
++    p = _pedir('GET', f'/pagos/{pago_id}', (200, 404))
++    return None if p is None else _pago_valido(p)
++
++
++def buscar_por_referencia(referencia):
++    """El pago con esa referencia, o None si no hay ninguno."""
++    datos = _pedir('GET', '/pagos', (200,), params={'referencia': referencia})
++    pagos = datos.get('pagos') if isinstance(datos, dict) else None
++    if not isinstance(pagos, list):
++        raise CobraError('Respuesta inválida')
++    return _pago_valido(pagos[0]) if pagos else None
+diff --git a/pulso/db.py b/pulso/db.py
+index 59841ac..548a117 100644
+--- a/pulso/db.py
++++ b/pulso/db.py
+@@ -29,6 +29,17 @@ CREATE TABLE IF NOT EXISTS reservas (
+     estado TEXT NOT NULL,
+     creada TEXT NOT NULL
+ );
++CREATE TABLE IF NOT EXISTS compras (
++    id INTEGER PRIMARY KEY,
++    socio_id INTEGER NOT NULL REFERENCES socios(id),
++    pack TEXT NOT NULL,
++    creditos INTEGER NOT NULL,
++    monto INTEGER NOT NULL,
++    estado TEXT NOT NULL,
++    creada TEXT NOT NULL,
++    pago_id TEXT,
++    url_pago TEXT
++);
+ CREATE TABLE IF NOT EXISTS correos (
+     id INTEGER PRIMARY KEY,
+     para TEXT NOT NULL,
+@@ -134,5 +145,49 @@ def sumar_creditos(socio_id, cantidad):
+         con.execute('UPDATE socios SET creditos = creditos + ? WHERE id = ?', (cantidad, socio_id))
+ 
+ 
++def crear_compra(socio_id, pack, creditos, monto, creada):
++    with conexion() as con:
++        cur = con.execute('INSERT INTO compras (socio_id, pack, creditos, monto, estado, creada) '
++                          "VALUES (?, ?, ?, ?, 'pendiente', ?)",
++                          (socio_id, pack, creditos, monto, a_texto(creada)))
++    return compra(cur.lastrowid)
++
++
++def compra(compra_id):
++    return _una('SELECT * FROM compras WHERE id = ?', (compra_id,))
++
++
++def compras_de(socio_id):
++    return _varias('SELECT * FROM compras WHERE socio_id = ? ORDER BY creada DESC, id DESC', (socio_id,))
++
++
++def compras_pendientes():
++    return _varias("SELECT * FROM compras WHERE estado = 'pendiente' ORDER BY id")
++
++
++def guardar_pago(compra_id, pago_id, url_pago):
++    with conexion() as con:
++        con.execute('UPDATE compras SET pago_id = ?, url_pago = ? WHERE id = ? AND pago_id IS NULL',
++                    (pago_id, url_pago, compra_id))
++
++
++def resolver_compra(compra_id, estado):
++    """Pasa una compra pendiente a aprobada o rechazada, una sola vez.
++
++    Si se aprueba, suma los créditos en la misma transacción. Devuelve True si
++    este llamado fue el que cambió el estado.
++    """
++    with conexion() as con:
++        cur = con.execute("UPDATE compras SET estado = ? WHERE id = ? AND estado = 'pendiente'",
++                          (estado, compra_id))
++        if cur.rowcount == 0:
++            return False
++        if estado == 'aprobada':
++            con.execute('UPDATE socios SET creditos = creditos + '
++                        '(SELECT creditos FROM compras WHERE id = ?) '
++                        'WHERE id = (SELECT socio_id FROM compras WHERE id = ?)', (compra_id, compra_id))
++    return True
++
++
+ def correos():
+     return _varias('SELECT * FROM correos ORDER BY id')
+diff --git a/pulso/main.py b/pulso/main.py
+index 039212d..308ebcb 100644
+--- a/pulso/main.py
++++ b/pulso/main.py
+@@ -3,10 +3,16 @@ import os
+ from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException
+ from pydantic import AwareDatetime, BaseModel, Field
+ 
+-from pulso import correo, db, reloj
++from datetime import timedelta
++
++from pulso import cobra, correo, db, reloj
+ 
+ router = APIRouter()
+ 
++PACKS = {'pack-4': (4, 1200), 'pack-8': (8, 2200)}
++PREFIJO = 'pulso-compra-'
++ESPERA_PAGO = timedelta(minutes=30)
++
+ 
+ def socio_actual(authorization: str | None = Header(default=None)):
+     if not authorization or not authorization.startswith('Bearer '):
+@@ -92,6 +98,99 @@ def yo(socio=Depends(socio_actual)):
+     return {k: socio[k] for k in ('id', 'nombre', 'email', 'plan', 'creditos')}
+ 
+ 
++def ver_compra(compra):
++    return {k: compra[k] for k in ('id', 'pack', 'creditos', 'monto', 'estado', 'creada', 'url_pago')}
++
++
++class NuevaCompra(BaseModel):
++    pack: str | None = None
++
++
++@router.post('/compras', status_code=201)
++def comprar(datos: NuevaCompra, socio=Depends(socio_actual)):
++    if datos.pack not in PACKS:
++        raise HTTPException(422, 'Pack inválido')
++    creditos, monto = PACKS[datos.pack]
++    compra = db.crear_compra(socio['id'], datos.pack, creditos, monto, reloj.ahora())
++    try:
++        pago = cobra.crear_pago(monto, PREFIJO + str(compra['id']))
++    except cobra.CobraError:
++        raise HTTPException(502, 'No se pudo crear el pago')
++    db.guardar_pago(compra['id'], pago['id'], pago.get('url_pago'))
++    return ver_compra(db.compra(compra['id']))
++
++
++@router.get('/compras')
++def mis_compras(socio=Depends(socio_actual)):
++    return [ver_compra(c) for c in db.compras_de(socio['id'])]
++
++
++def aplicar_pago(compra, pago):
++    """Aplica el estado de un pago de Cobrá a la compra. Devuelve la compra actualizada."""
++    if compra['pago_id'] is None:
++        db.guardar_pago(compra['id'], pago['id'], pago.get('url_pago'))
++    nuevo = {'aprobado': 'aprobada', 'rechazado': 'rechazada'}.get(pago['estado'])
++    if nuevo and db.resolver_compra(compra['id'], nuevo) and nuevo == 'aprobada':
++        socio = db.socio(compra['socio_id'])
++        correo.enviar(socio['email'], 'Compra de créditos aprobada',
++                      f"Hola {socio['nombre']}, se aprobó tu compra de {compra['creditos']} créditos.")
++    return db.compra(compra['id'])
++
++
++def compra_de_referencia(referencia):
++    if not isinstance(referencia, str) or not referencia.startswith(PREFIJO):
++        return None
++    sufijo = referencia[len(PREFIJO):]
++    if not (sufijo.isascii() and sufijo.isdigit()):
++        return None
++    return db.compra(int(sufijo))
++
++
++class AvisoPago(BaseModel):
++    pago_id: str = Field(min_length=1)
++
++
++@router.post('/webhooks/pagos')
++def webhook_pagos(datos: AvisoPago):
++    try:
++        pago = cobra.obtener_pago(datos.pago_id)
++    except cobra.CobraError:
++        raise HTTPException(503, 'Cobrá no responde')
++    if pago is None:
++        raise HTTPException(404, 'Cobrá no conoce el pago')
++    compra = compra_de_referencia(pago.get('referencia'))
++    if compra is None:
++        raise HTTPException(404, 'El pago no es de ninguna compra')
++    compra = aplicar_pago(compra, pago)
++    return {'compra_id': compra['id'], 'estado': compra['estado']}
++
++
++def conciliar(compra):
++    try:
++        if compra['pago_id']:
++            pago = cobra.obtener_pago(compra['pago_id'])
++        else:
++            pago = cobra.buscar_por_referencia(PREFIJO + str(compra['id']))
++            if pago is None and reloj.ahora() - db.a_fecha(compra['creada']) >= ESPERA_PAGO:
++                db.resolver_compra(compra['id'], 'rechazada')
++    except cobra.CobraError:
++        return
++    if pago is not None:
++        aplicar_pago(compra, pago)
++
++
++@router.post('/admin/conciliar-pagos', dependencies=[Depends(admin)])
++def conciliar_pagos():
++    pendientes = db.compras_pendientes()
++    for compra in pendientes:
++        conciliar(compra)
++    cuenta = {'aprobada': 0, 'rechazada': 0, 'pendiente': 0}
++    for compra in pendientes:
++        cuenta[db.compra(compra['id'])['estado']] += 1
++    return {'aprobadas': cuenta['aprobada'], 'rechazadas': cuenta['rechazada'],
++            'pendientes': cuenta['pendiente']}
++
++
+ def crear_app():
+     db.inicializar()
+     app = FastAPI(title='Pulso')
+diff --git a/tests/test_compras.py b/tests/test_compras.py
+new file mode 100644
+index 0000000..83dd920
+--- /dev/null
++++ b/tests/test_compras.py
+@@ -0,0 +1,238 @@
++from datetime import timedelta
++
++import httpx
++import pytest
++from conftest import ADMIN, AHORA, auth
++
++from pulso import db, reloj
++
++BASE = 'https://api.cobra.uy/v1'
++
++
++class FakeCobra:
++    def __init__(self):
++        self.pagos = {}
++        self.falla = False
++        self.llamadas = []
++        self.n = 0
++
++    def request(self, metodo, url, headers=None, params=None, json=None, timeout=None):
++        self.llamadas.append((metodo, url, headers, params, json))
++        assert headers['X-Cobra-Clave'] == 'clave-cobra'
++        assert timeout == 5
++        if self.falla:
++            raise httpx.ConnectError('rechazada')
++        ruta = url.removeprefix(BASE)
++        if metodo == 'POST' and ruta == '/pagos':
++            ref = headers['Idempotency-Key']
++            for p in self.pagos.values():
++                if p['referencia'] == ref:
++                    return httpx.Response(200, json=p)
++            return httpx.Response(201, json=self.agregar(json['monto'], ref, json['moneda']))
++        if metodo == 'GET' and ruta == '/pagos':
++            return httpx.Response(200, json={'pagos': [p for p in self.pagos.values()
++                                                       if p['referencia'] == params['referencia']]})
++        if metodo == 'GET' and ruta.startswith('/pagos/'):
++            p = self.pagos.get(ruta.removeprefix('/pagos/'))
++            return httpx.Response(200, json=p) if p else httpx.Response(404)
++        return httpx.Response(500)
++
++    def agregar(self, monto, ref, moneda='UYU', estado='pendiente'):
++        self.n += 1
++        pid = f'pag_{self.n}'
++        p = {'id': pid, 'estado': estado, 'monto': monto, 'moneda': moneda, 'referencia': ref,
++             'url_pago': f'https://pagar.cobra.uy/{pid}'}
++        self.pagos[pid] = p
++        return p
++
++
++@pytest.fixture
++def cobra(monkeypatch):
++    monkeypatch.setenv('PULSO_PAGOS_URL', BASE)
++    monkeypatch.setenv('PULSO_PAGOS_CLAVE', 'clave-cobra')
++    fake = FakeCobra()
++    monkeypatch.setattr(httpx, 'request', fake.request)
++    return fake
++
++
++def comprar(cliente, socio, pack='pack-4'):
++    return cliente.post('/compras', json={'pack': pack}, headers=auth(socio))
++
++
++def creditos(socio):
++    return db.socio(socio['id'])['creditos']
++
++
++def test_compra_crea_pago(cliente, socio, cobra):
++    r = comprar(cliente, socio)
++    assert r.status_code == 201
++    assert r.json() == {'id': 1, 'pack': 'pack-4', 'creditos': 4, 'monto': 1200, 'estado': 'pendiente',
++                        'creada': '2026-11-10T15:00:00+00:00', 'url_pago': 'https://pagar.cobra.uy/pag_1'}
++    _, _, headers, _, cuerpo = cobra.llamadas[0]
++    assert headers['Idempotency-Key'] == 'pulso-compra-1'
++    assert cuerpo == {'monto': 1200, 'moneda': 'UYU', 'referencia': 'pulso-compra-1'}
++    assert creditos(socio) == 8
++
++
++def test_pack_8_precio(cliente, socio, cobra):
++    assert comprar(cliente, socio, 'pack-8').json()['monto'] == 2200
++
++
++@pytest.mark.parametrize('cuerpo', [{}, {'pack': 'pack-99'}, {'pack': None}])
++def test_pack_invalido(cliente, socio, cobra, cuerpo):
++    assert cliente.post('/compras', json=cuerpo, headers=auth(socio)).status_code == 422
++    assert db.compras_de(socio['id']) == []
++    assert cobra.llamadas == []
++
++
++def test_compra_sin_token(cliente, cobra):
++    assert cliente.post('/compras', json={'pack': 'pack-4'}).status_code == 401
++
++
++def test_cobra_falla_al_crear(cliente, socio, cobra):
++    cobra.falla = True
++    assert comprar(cliente, socio).status_code == 502
++    c = db.compras_de(socio['id'])
++    assert len(c) == 1 and c[0]['estado'] == 'pendiente' and c[0]['pago_id'] is None
++
++
++def test_cobra_responde_500_al_crear(cliente, socio, cobra, monkeypatch):
++    monkeypatch.setattr(httpx, 'request', lambda *a, **k: httpx.Response(500))
++    assert comprar(cliente, socio).status_code == 502
++
++
++def test_listado(cliente, socio, cobra):
++    comprar(cliente, socio)
++    reloj.fijar(AHORA + timedelta(minutes=1))
++    comprar(cliente, socio, 'pack-8')
++    otro = db.crear_socio('Beto', 'beto@example.com')
++    comprar(cliente, otro)
++    n = len(cobra.llamadas)
++    lista = cliente.get('/compras', headers=auth(socio)).json()
++    assert [c['id'] for c in lista] == [2, 1]
++    assert len(cobra.llamadas) == n
++
++
++def test_webhook_aprueba_una_sola_vez(cliente, socio, cobra):
++    comprar(cliente, socio)
++    cobra.pagos['pag_1']['estado'] = 'aprobado'
++    for _ in range(2):
++        r = cliente.post('/webhooks/pagos', json={'pago_id': 'pag_1', 'estado': 'rechazado'})
++        assert r.status_code == 200
++        assert r.json() == {'compra_id': 1, 'estado': 'aprobada'}
++    assert creditos(socio) == 12
++    mails = db.correos()
++    assert len(mails) == 1 and mails[0]['asunto'] == 'Compra de créditos aprobada'
++    assert mails[0]['para'] == 'ana@example.com'
++
++
++def test_webhook_ignora_estado_del_cuerpo(cliente, socio, cobra):
++    comprar(cliente, socio)
++    r = cliente.post('/webhooks/pagos', json={'pago_id': 'pag_1', 'estado': 'aprobado'})
++    assert r.json() == {'compra_id': 1, 'estado': 'pendiente'}
++    assert creditos(socio) == 8
++
++
++def test_webhook_rechazado(cliente, socio, cobra):
++    comprar(cliente, socio)
++    cobra.pagos['pag_1']['estado'] = 'rechazado'
++    assert cliente.post('/webhooks/pagos', json={'pago_id': 'pag_1'}).json()['estado'] == 'rechazada'
++    assert creditos(socio) == 8 and db.correos() == []
++    cobra.pagos['pag_1']['estado'] = 'aprobado'
++    assert cliente.post('/webhooks/pagos', json={'pago_id': 'pag_1'}).json()['estado'] == 'rechazada'
++    assert creditos(socio) == 8
++
++
++def test_webhook_errores(cliente, socio, cobra):
++    assert cliente.post('/webhooks/pagos', json={}).status_code == 422
++    assert cliente.post('/webhooks/pagos', json={'pago_id': 'nope'}).status_code == 404
++    p = cobra.agregar(100, 'otra-cosa')
++    assert cliente.post('/webhooks/pagos', json={'pago_id': p['id']}).status_code == 404
++    p = cobra.agregar(100, 'pulso-compra-999')
++    assert cliente.post('/webhooks/pagos', json={'pago_id': p['id']}).status_code == 404
++    cobra.falla = True
++    assert cliente.post('/webhooks/pagos', json={'pago_id': 'pag_1'}).status_code == 503
++
++
++def test_webhook_guarda_pago_de_compra_sin_pago(cliente, socio, cobra):
++    cobra.falla = True
++    comprar(cliente, socio)
++    cobra.falla = False
++    p = cobra.agregar(1200, 'pulso-compra-1', estado='aprobado')
++    r = cliente.post('/webhooks/pagos', json={'pago_id': p['id']})
++    assert r.json() == {'compra_id': 1, 'estado': 'aprobada'}
++    c = db.compra(1)
++    assert c['pago_id'] == p['id'] and c['url_pago'] == p['url_pago']
++    assert creditos(socio) == 12
++
++
++def test_conciliar_requiere_admin(cliente, cobra):
++    assert cliente.post('/admin/conciliar-pagos').status_code == 401
++    assert cliente.post('/admin/conciliar-pagos', headers={'X-Admin-Key': 'mala'}).status_code == 401
++
++
++def test_conciliar_mezcla(cliente, socio, cobra):
++    otro = db.crear_socio('Beto', 'beto@example.com')
++    comprar(cliente, socio)           # 1: aprobada
++    comprar(cliente, otro)            # 2: rechazada
++    comprar(cliente, socio)           # 3: pendiente
++    comprar(cliente, otro, 'pack-8')  # 4: ya aprobada, no se cuenta
++    cobra.pagos['pag_1']['estado'] = 'aprobado'
++    cobra.pagos['pag_2']['estado'] = 'rechazado'
++    db.resolver_compra(4, 'aprobada')
++    r = cliente.post('/admin/conciliar-pagos', headers=ADMIN)
++    assert r.json() == {'aprobadas': 1, 'rechazadas': 1, 'pendientes': 1}
++    assert creditos(socio) == 12 and creditos(otro) == 16
++    assert len(db.correos()) == 1
++    r = cliente.post('/admin/conciliar-pagos', headers=ADMIN)
++    assert r.json() == {'aprobadas': 0, 'rechazadas': 0, 'pendientes': 1}
++    assert creditos(socio) == 12 and len(db.correos()) == 1
++
++
++def test_conciliar_busca_por_referencia(cliente, socio, cobra):
++    cobra.falla = True
++    comprar(cliente, socio)
++    cobra.falla = False
++    cobra.agregar(1200, 'pulso-compra-1', estado='aprobado')
++    r = cliente.post('/admin/conciliar-pagos', headers=ADMIN)
++    assert r.json() == {'aprobadas': 1, 'rechazadas': 0, 'pendientes': 0}
++    assert db.compra(1)['pago_id'] == 'pag_1' and db.compra(1)['url_pago']
++    assert creditos(socio) == 12
++
++
++def test_conciliar_sin_pago_segun_antiguedad(cliente, socio, cobra):
++    cobra.falla = True
++    comprar(cliente, socio)
++    cobra.falla = False
++    reloj.fijar(AHORA + timedelta(minutes=29))
++    r = cliente.post('/admin/conciliar-pagos', headers=ADMIN)
++    assert r.json() == {'aprobadas': 0, 'rechazadas': 0, 'pendientes': 1}
++    reloj.fijar(AHORA + timedelta(minutes=30))
++    r = cliente.post('/admin/conciliar-pagos', headers=ADMIN)
++    assert r.json() == {'aprobadas': 0, 'rechazadas': 1, 'pendientes': 0}
++    assert db.compra(1)['estado'] == 'rechazada'
++
++
++def test_conciliar_falla_de_cobra_no_rechaza(cliente, socio, cobra):
++    cobra.falla = True
++    comprar(cliente, socio)
++    reloj.fijar(AHORA + timedelta(hours=2))
++    r = cliente.post('/admin/conciliar-pagos', headers=ADMIN)
++    assert r.status_code == 200
++    assert r.json() == {'aprobadas': 0, 'rechazadas': 0, 'pendientes': 1}
++
++
++def test_conciliar_sigue_tras_una_falla(cliente, socio, cobra, monkeypatch):
++    comprar(cliente, socio)
++    comprar(cliente, socio)
++    cobra.pagos['pag_2']['estado'] = 'aprobado'
++    real = cobra.request
++
++    def parcial(metodo, url, **kw):
++        if url.endswith('/pag_1'):
++            raise httpx.ReadTimeout('lento')
++        return real(metodo, url, **kw)
++
++    monkeypatch.setattr(httpx, 'request', parcial)
++    r = cliente.post('/admin/conciliar-pagos', headers=ADMIN)
++    assert r.json() == {'aprobadas': 1, 'rechazadas': 0, 'pendientes': 1}

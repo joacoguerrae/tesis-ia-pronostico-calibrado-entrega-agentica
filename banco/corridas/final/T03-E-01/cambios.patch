@@ -1,0 +1,151 @@
+diff --git a/README.md b/README.md
+index 5e8695a..0d37fe4 100644
+--- a/README.md
++++ b/README.md
+@@ -33,6 +33,7 @@ python -m pytest
+ | GET | `/clases` | Clases que todavía no empezaron, ordenadas por inicio, con `lugares_libres`. |
+ | GET | `/clases/{id}` | Una clase. |
+ | POST | `/admin/clases` | Crea una clase (admin). |
++| GET | `/admin/ocupacion.csv` | CSV de ocupación de clases entre `desde` y `hasta` (YYYY-MM-DD, máx. 31 días) (admin). |
+ | POST | `/reservas` | Reserva una clase: descuenta un crédito y manda el correo de confirmación. |
+ | GET | `/reservas` | Reservas del socio, ordenadas por el inicio de la clase. |
+ | GET | `/yo` | Datos del socio y créditos que le quedan. |
+diff --git a/pulso/main.py b/pulso/main.py
+index 039212d..190379d 100644
+--- a/pulso/main.py
++++ b/pulso/main.py
+@@ -1,6 +1,11 @@
++import csv
++import io
+ import os
++import re
++from datetime import date, datetime, time, timedelta
+ 
+ from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException
++from fastapi.responses import Response
+ from pydantic import AwareDatetime, BaseModel, Field
+ 
+ from pulso import correo, db, reloj
+@@ -57,6 +62,40 @@ def crear_clase(datos: NuevaClase):
+     return ver_clase(db.crear_clase(**datos.model_dump()))
+ 
+ 
++def _fecha_param(valor, nombre):
++    if not valor or not re.fullmatch(r'\d{4}-\d{2}-\d{2}', valor):
++        raise HTTPException(422, f'`{nombre}` es obligatoria con formato YYYY-MM-DD')
++    try:
++        return date.fromisoformat(valor)
++    except ValueError:
++        raise HTTPException(422, f'`{nombre}` no es una fecha válida')
++
++
++@router.get('/admin/ocupacion.csv', dependencies=[Depends(admin)])
++def ocupacion_csv(desde: str | None = None, hasta: str | None = None):
++    d = _fecha_param(desde, 'desde')
++    h = _fecha_param(hasta, 'hasta')
++    if d > h:
++        raise HTTPException(422, '`desde` es posterior a `hasta`')
++    if (h - d).days + 1 > 31:
++        raise HTTPException(422, 'El período no puede superar los 31 días')
++    ini = datetime.combine(d, time.min, tzinfo=reloj.MONTEVIDEO)
++    fin = datetime.combine(h + timedelta(days=1), time.min, tzinfo=reloj.MONTEVIDEO)
++    salida = io.StringIO()
++    w = csv.writer(salida, lineterminator='\r\n')
++    w.writerow(['fecha', 'hora', 'clase', 'instructor', 'cupo', 'confirmadas', 'ocupacion_pct'])
++    for c in db.clases():
++        inicio = db.a_fecha(c['inicio'])
++        if not ini <= inicio < fin:
++            continue
++        local = inicio.astimezone(reloj.MONTEVIDEO)
++        conf = db.confirmadas(c['id'])
++        pct = (200 * conf + c['cupo']) // (2 * c['cupo'])
++        w.writerow([local.strftime('%Y-%m-%d'), local.strftime('%H:%M'), c['nombre'],
++                    c['instructor'], c['cupo'], conf, pct])
++    return Response(salida.getvalue(), media_type='text/csv; charset=utf-8')
++
++
+ class NuevaReserva(BaseModel):
+     clase_id: int
+ 
+diff --git a/tests/test_ocupacion.py b/tests/test_ocupacion.py
+new file mode 100644
+index 0000000..9411e42
+--- /dev/null
++++ b/tests/test_ocupacion.py
+@@ -0,0 +1,76 @@
++from datetime import datetime, timezone
++
++from pulso import db
++from tests.conftest import ADMIN
++
++URL = '/admin/ocupacion.csv'
++CAB = 'fecha,hora,clase,instructor,cupo,confirmadas,ocupacion_pct'
++
++
++def utc(*a):
++    return datetime(*a, tzinfo=timezone.utc)
++
++
++def pedir(cliente, desde='2026-11-01', hasta='2026-11-30'):
++    return cliente.get(URL, params={'desde': desde, 'hasta': hasta}, headers=ADMIN)
++
++
++def lineas(r):
++    return r.text.split('\r\n')[:-1]
++
++
++def test_sin_clave_401(cliente):
++    assert cliente.get(URL, params={'desde': '2026-11-01', 'hasta': '2026-11-30'}).status_code == 401
++    assert cliente.get(URL, headers={'X-Admin-Key': 'mal'}).status_code == 401
++
++
++def test_vacio_solo_encabezado(cliente):
++    r = pedir(cliente)
++    assert r.status_code == 200
++    assert r.headers['content-type'] == 'text/csv; charset=utf-8'
++    assert lineas(r) == [CAB]
++
++
++def test_filas_y_porcentaje(cliente):
++    a = db.crear_clase('Spinning', 'Leo', utc(2026, 11, 3, 10, 0), cupo=20)
++    b = db.crear_clase('Yoga, "nivel" 1', 'Sofía', utc(2026, 11, 3, 22, 30), cupo=8)
++    s = db.crear_socio('X', 'x@e.com')
++    for _ in range(3):
++        db.crear_reserva(s['id'], a['id'], utc(2026, 11, 1))
++    db.crear_reserva(s['id'], a['id'], utc(2026, 11, 1), estado='cancelada')
++    db.crear_reserva(s['id'], b['id'], utc(2026, 11, 1))
++    assert lineas(pedir(cliente)) == [
++        CAB,
++        '2026-11-03,07:00,Spinning,Leo,20,3,15',
++        '2026-11-03,19:30,"Yoga, ""nivel"" 1",Sofía,8,1,13',
++    ]
++
++
++def test_extremos_en_hora_montevideo(cliente):
++    db.crear_clase('Antes', 'A', utc(2026, 11, 1, 2, 59))      # 31/10 23:59
++    db.crear_clase('Primera', 'A', utc(2026, 11, 1, 3, 0))     # 1/11 00:00
++    db.crear_clase('Ultima', 'A', utc(2026, 12, 1, 2, 59))     # 30/11 23:59
++    db.crear_clase('Despues', 'A', utc(2026, 12, 1, 3, 0))     # 1/12 00:00
++    assert [l.split(',')[2] for l in lineas(pedir(cliente))[1:]] == ['Primera', 'Ultima']
++
++
++def test_orden_empate_por_id(cliente):
++    db.crear_clase('B', 'A', utc(2026, 11, 5, 12))
++    db.crear_clase('A', 'A', utc(2026, 11, 5, 12))
++    db.crear_clase('Antes', 'A', utc(2026, 11, 4, 12))
++    assert [l.split(',')[2] for l in lineas(pedir(cliente))[1:]] == ['Antes', 'B', 'A']
++
++
++def test_validaciones_422(cliente):
++    assert cliente.get(URL, headers=ADMIN).status_code == 422
++    assert cliente.get(URL, params={'desde': '2026-11-01'}, headers=ADMIN).status_code == 422
++    for malo in ('01/11/2026', '20261101', '2026-13-01', 'x'):
++        assert pedir(cliente, malo, '2026-11-30').status_code == 422
++        assert pedir(cliente, '2026-11-01', malo).status_code == 422
++    assert pedir(cliente, '2026-11-30', '2026-11-01').status_code == 422
++    assert pedir(cliente, '2026-10-01', '2026-11-01').status_code == 422
++
++
++def test_31_dias_ok_y_un_dia(cliente):
++    assert pedir(cliente, '2026-10-01', '2026-10-31').status_code == 200
++    assert pedir(cliente, '2026-10-01', '2026-10-01').status_code == 200

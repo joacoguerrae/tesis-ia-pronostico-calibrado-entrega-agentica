@@ -1,0 +1,184 @@
+diff --git a/pulso/db.py b/pulso/db.py
+index 59841ac..fa5ac9b 100644
+--- a/pulso/db.py
++++ b/pulso/db.py
+@@ -48,6 +48,8 @@ def conexion():
+     con = sqlite3.connect(ruta())
+     con.row_factory = sqlite3.Row
+     con.execute('PRAGMA foreign_keys = ON')
++    # lower() de SQLite solo entiende ASCII; esta entiende tildes (Sofía = SOFÍA).
++    con.create_function('plegar', 1, lambda s: s.casefold() if s is not None else None, deterministic=True)
+     try:
+         yield con
+         con.commit()
+@@ -109,6 +111,29 @@ def clases():
+     return _varias('SELECT * FROM clases ORDER BY inicio, id')
+ 
+ 
++def clases_filtradas(despues_de, desde=None, hasta_excl=None, instructor=None, con_lugar=False, limite=20, offset=0):
++    """Clases que empiezan después de `despues_de` (y, si se pasan, desde <= inicio < hasta_excl),
++    paginadas. Devuelve (clases, total). Los momentos son datetimes con zona."""
++    donde = ['c.inicio > ?']
++    params = [a_texto(despues_de)]
++    if desde is not None:
++        donde.append('c.inicio >= ?')
++        params.append(a_texto(desde))
++    if hasta_excl is not None:
++        donde.append('c.inicio < ?')
++        params.append(a_texto(hasta_excl))
++    if instructor is not None:
++        donde.append('plegar(c.instructor) = plegar(?)')
++        params.append(instructor)
++    if con_lugar:
++        donde.append("c.cupo > (SELECT COUNT(*) FROM reservas r WHERE r.clase_id = c.id AND r.estado = 'confirmada')")
++    cond = ' AND '.join(donde)
++    total = _una(f'SELECT COUNT(*) AS n FROM clases c WHERE {cond}', params)['n']
++    filas = _varias(f'SELECT c.* FROM clases c WHERE {cond} ORDER BY c.inicio, c.id LIMIT ? OFFSET ?',
++                    params + [limite, offset])
++    return filas, total
++
++
+ def confirmadas(clase_id):
+     return _una("SELECT COUNT(*) AS n FROM reservas WHERE clase_id = ? AND estado = 'confirmada'", (clase_id,))['n']
+ 
+diff --git a/pulso/main.py b/pulso/main.py
+index 039212d..a17f634 100644
+--- a/pulso/main.py
++++ b/pulso/main.py
+@@ -1,6 +1,8 @@
+ import os
++import re
++from datetime import date, datetime, time, timedelta
+ 
+-from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException
++from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Response
+ from pydantic import AwareDatetime, BaseModel, Field
+ 
+ from pulso import correo, db, reloj
+@@ -30,10 +32,38 @@ def ver_reserva(reserva):
+     return {k: reserva[k] for k in ('id', 'clase_id', 'estado', 'creada')}
+ 
+ 
++def parsear_dia(texto, nombre):
++    if texto is None:
++        return None
++    try:
++        if not re.fullmatch(r'\d{4}-\d{2}-\d{2}', texto):
++            raise ValueError
++        return date.fromisoformat(texto)
++    except ValueError:
++        raise HTTPException(422, f'{nombre} debe tener formato YYYY-MM-DD')
++
++
++def inicio_del_dia(dia):
++    """Medianoche de Montevideo de ese día, como momento con zona."""
++    return datetime.combine(dia, time.min, tzinfo=reloj.MONTEVIDEO)
++
++
+ @router.get('/clases')
+-def listar_clases():
+-    ahora = reloj.ahora()
+-    return [ver_clase(c) for c in db.clases() if db.a_fecha(c['inicio']) > ahora]
++def listar_clases(response: Response, desde: str | None = None, hasta: str | None = None,
++                  instructor: str | None = None, con_lugar: bool = False,
++                  pagina: int = Query(1, ge=1), por_pagina: int = Query(20, ge=1, le=50)):
++    d = parsear_dia(desde, 'desde')
++    h = parsear_dia(hasta, 'hasta')
++    if d and h and d > h:
++        raise HTTPException(422, 'desde no puede ser posterior a hasta')
++    clases, total = db.clases_filtradas(
++        reloj.ahora(),
++        desde=inicio_del_dia(d) if d else None,
++        hasta_excl=inicio_del_dia(h + timedelta(days=1)) if h else None,
++        instructor=instructor, con_lugar=con_lugar,
++        limite=por_pagina, offset=(pagina - 1) * por_pagina)
++    response.headers['X-Total'] = str(total)
++    return [ver_clase(c) for c in clases]
+ 
+ 
+ @router.get('/clases/{clase_id}')
+diff --git a/tests/test_base.py b/tests/test_base.py
+index 5d9460b..65a5e35 100644
+--- a/tests/test_base.py
++++ b/tests/test_base.py
+@@ -1,4 +1,4 @@
+-from datetime import timedelta
++from datetime import datetime, timedelta, timezone
+ 
+ from conftest import ADMIN, AHORA, auth
+ from pulso import db
+@@ -79,3 +79,74 @@ def test_mis_reservas_en_orden_de_clase(cliente, socio):
+         cliente.post('/reservas', json={'clase_id': clase['id']}, headers=auth(socio))
+     r = cliente.get('/reservas', headers=auth(socio))
+     assert [x['clase_id'] for x in r.json()] == [temprano['id'], tarde['id']]
++
++
++# --- Filtros y paginación de GET /clases ---
++
++def _clase_en(inicio, nombre='Yoga', instructor='Leo', **kw):
++    return db.crear_clase(nombre, instructor, inicio, **kw)
++
++
++def test_filtra_por_dia_en_hora_de_montevideo(cliente):
++    # 13/11 02:30 UTC = 12/11 23:30 en Montevideo; 13/11 03:00 UTC = 13/11 00:00.
++    a = _clase_en(datetime(2026, 11, 13, 2, 30, tzinfo=timezone.utc))
++    b = _clase_en(datetime(2026, 11, 13, 3, 0, tzinfo=timezone.utc))
++    c = _clase_en(datetime(2026, 11, 14, 2, 59, tzinfo=timezone.utc))
++    d = _clase_en(datetime(2026, 11, 14, 3, 0, tzinfo=timezone.utc))
++
++    def ids(q):
++        return [x['id'] for x in cliente.get('/clases?' + q).json()]
++
++    assert ids('desde=2026-11-13&hasta=2026-11-13') == [b['id'], c['id']]
++    assert ids('desde=2026-11-13') == [b['id'], c['id'], d['id']]
++    assert ids('hasta=2026-11-12') == [a['id']]
++
++
++def test_filtra_por_instructor_sin_mayusculas(cliente):
++    _clase_en(AHORA + timedelta(hours=1), instructor='Sofía')
++    _clase_en(AHORA + timedelta(hours=2), instructor='Leo')
++    r = cliente.get('/clases', params={'instructor': 'SOFÍA'})
++    assert [x['instructor'] for x in r.json()] == ['Sofía']
++    assert r.headers['X-Total'] == '1'
++    assert cliente.get('/clases?instructor=Sof').json() == []
++
++
++def test_con_lugar(cliente, socio):
++    llena = _clase_en(AHORA + timedelta(hours=1), cupo=1)
++    libre = _clase_en(AHORA + timedelta(hours=2), cupo=1)
++    db.crear_reserva(socio['id'], llena['id'], AHORA)
++    r = cliente.get('/clases?con_lugar=true')
++    assert [x['id'] for x in r.json()] == [libre['id']]
++    assert r.headers['X-Total'] == '1'
++    assert len(cliente.get('/clases?con_lugar=false').json()) == 2
++    assert len(cliente.get('/clases').json()) == 2
++
++
++def test_filtros_no_listan_empezadas(cliente):
++    _clase_en(AHORA - timedelta(hours=1))
++    r = cliente.get('/clases?desde=2026-11-01')
++    assert r.json() == [] and r.headers['X-Total'] == '0'
++
++
++def test_paginacion_y_total(cliente):
++    ids = [_clase_en(AHORA + timedelta(hours=1 + i))['id'] for i in range(5)]
++    r = cliente.get('/clases?pagina=2&por_pagina=2')
++    assert [x['id'] for x in r.json()] == ids[2:4]
++    assert r.headers['X-Total'] == '5'
++    assert [x['id'] for x in cliente.get('/clases?pagina=3&por_pagina=2').json()] == ids[4:]
++    r = cliente.get('/clases?pagina=9&por_pagina=2')
++    assert r.status_code == 200 and r.json() == [] and r.headers['X-Total'] == '5'
++    assert len(cliente.get('/clases').json()) == 5
++
++
++def test_paginacion_empate_por_id(cliente):
++    inicio = AHORA + timedelta(hours=1)
++    ids = [_clase_en(inicio)['id'] for _ in range(3)]
++    assert [x['id'] for x in cliente.get('/clases?por_pagina=3').json()] == ids
++
++
++def test_parametros_invalidos(cliente):
++    for q in ('pagina=0', 'por_pagina=0', 'por_pagina=51', 'pagina=x', 'desde=2026-1-5', 'hasta=12/11/2026',
++              'desde=20261112', 'desde=2026-02-30', 'desde=2026-11-14&hasta=2026-11-13'):
++        assert cliente.get('/clases?' + q).status_code == 422, q
++    assert cliente.get('/clases?por_pagina=50').status_code == 200

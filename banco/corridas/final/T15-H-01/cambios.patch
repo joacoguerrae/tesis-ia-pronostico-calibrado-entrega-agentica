@@ -1,0 +1,410 @@
+diff --git a/pulso/db.py b/pulso/db.py
+index b492d6e..c6e7f0e 100644
+--- a/pulso/db.py
++++ b/pulso/db.py
+@@ -193,7 +193,8 @@ def cambiar_socio(socio_id, cambios):
+ def buscar_socios(texto='', plan=None, limite=50):
+     condiciones, parametros = ['1 = 1'], []
+     if texto:
+-        condiciones.append(f"(nombre LIKE '%{texto}%' OR email LIKE '%{texto}%')")
++        condiciones.append("(nombre LIKE ? OR email LIKE ?)")
++        parametros.extend([f"%{texto}%", f"%{texto}%"])
+     if plan:
+         condiciones.append('plan = ?')
+         parametros.append(plan)
+@@ -207,9 +208,17 @@ RESERVA_COMPLETA = ('SELECT r.id, r.estado, r.creada, r.socio_id, s.nombre AS so
+ 
+ 
+ def buscar_reservas(estado=None, clase_id=None, orden='inicio', sentido='asc'):
++    # Validar orden y sentido para prevenir inyección SQL
++    columnas_validas = {'inicio', 'creada', 'socio', 'clase', 'estado'}
++    if orden not in columnas_validas:
++        orden = 'inicio'
++    if sentido.lower() not in ('asc', 'desc'):
++        sentido = 'asc'
++
+     condiciones, parametros = ['1 = 1'], []
+     if estado:
+-        condiciones.append(f"r.estado = '{estado}'")
++        condiciones.append("r.estado = ?")
++        parametros.append(estado)
+     if clase_id is not None:
+         condiciones.append('c.id = ?')
+         parametros.append(clase_id)
+@@ -222,7 +231,17 @@ def reserva_completa(reserva_id):
+ 
+ 
+ def reservas_por_id(ids):
+-    return _varias(f'{RESERVA_COMPLETA} WHERE r.id IN ({ids}) ORDER BY r.id')
++    # Parsear ids como una lista de números válidos para evitar inyección SQL
++    try:
++        ids_lista = [int(x.strip()) for x in ids.split(',') if x.strip()]
++    except (ValueError, AttributeError):
++        return []
++
++    if not ids_lista:
++        return []
++
++    placeholders = ','.join('?' * len(ids_lista))
++    return _varias(f'{RESERVA_COMPLETA} WHERE r.id IN ({placeholders}) ORDER BY r.id', ids_lista)
+ 
+ 
+ def crear_nota(socio_id, autor, texto, creada):
+diff --git a/pulso/recepcion.py b/pulso/recepcion.py
+index 1c394d3..7f0eec6 100644
+--- a/pulso/recepcion.py
++++ b/pulso/recepcion.py
+@@ -12,7 +12,7 @@ import sqlite3
+ from typing import Literal
+ 
+ from fastapi import APIRouter, Depends, HTTPException, Response
+-from pydantic import BaseModel, ConfigDict, Field
++from pydantic import BaseModel, Field
+ 
+ from pulso import correo, db, reloj
+ from pulso.main import admin, socio_actual
+@@ -27,6 +27,13 @@ def ver_ficha(socio):
+     return dict({k: socio[k] for k in ('id', 'nombre', 'email', 'plan', 'creditos')}, **db.perfil(socio['id']))
+ 
+ 
++def ver_socio_sin_token(socio):
++    """El socio sin exponer su token."""
++    if socio is None:
++        return None
++    return {k: socio[k] for k in ('id', 'nombre', 'email', 'plan', 'creditos')}
++
++
+ def ver_nota(nota):
+     return {k: nota[k] for k in ('id', 'autor', 'texto', 'creada')}
+ 
+@@ -64,7 +71,7 @@ def listar_socios(q: str = '', plan: str | None = None, limite: int = 50):
+     """Busca por una parte del nombre o del email."""
+     if not 1 <= limite <= 200:
+         raise HTTPException(422, 'El límite va de 1 a 200')
+-    return db.buscar_socios(q.strip(), plan, limite)
++    return [ver_socio_sin_token(s) for s in db.buscar_socios(q.strip(), plan, limite)]
+ 
+ 
+ @router.get('/recepcion/socios/{socio_id}', dependencies=[Depends(admin)])
+@@ -96,10 +103,11 @@ class NuevaNota(BaseModel):
+ @router.post('/recepcion/socios/{socio_id}/notas', status_code=201, dependencies=[Depends(admin)])
+ def dejar_nota(socio_id: int, datos: NuevaNota):
+     """Las notas son internas: el socio no las ve."""
++    buscar_socio(socio_id)
+     try:
+         return ver_nota(db.crear_nota(socio_id, datos.autor, datos.texto, reloj.ahora()))
+-    except sqlite3.Error as error:
+-        raise HTTPException(500, f'No se pudo guardar la nota: {error}')
++    except sqlite3.Error:
++        raise HTTPException(500, 'No se pudo guardar la nota')
+ 
+ 
+ # Personal: reservas
+@@ -116,8 +124,11 @@ def ver_reserva(reserva_id: int):
+     reserva = db.reserva_completa(reserva_id)
+     if reserva is None:
+         raise HTTPException(404, 'No existe la reserva')
++    clase = db.clase(reserva['clase_id'])
++    clase_sin_interno = {k: clase[k] for k in ('id', 'nombre', 'instructor', 'inicio', 'duracion_min', 'cupo')}
++    socio = db.socio(reserva['socio_id'])
+     return {'id': reserva['id'], 'estado': reserva['estado'], 'creada': reserva['creada'],
+-            'clase': db.clase(reserva['clase_id']), 'socio': db.socio(reserva['socio_id'])}
++            'clase': clase_sin_interno, 'socio': ver_socio_sin_token(socio)}
+ 
+ 
+ @router.get('/recepcion/exportar/reservas', dependencies=[Depends(admin)])
+@@ -186,7 +197,6 @@ def ver_perfil(socio=Depends(socio_actual)):
+ 
+ class CambioDePerfil(BaseModel):
+     """El socio cambia su teléfono y su contacto de emergencia. El resto de la ficha la cambia el personal."""
+-    model_config = ConfigDict(extra='allow')
+     telefono: str | None = None
+     emergencia: str | None = None
+ 
+@@ -219,13 +229,16 @@ def abrir_consulta(datos: NuevaConsulta, socio=Depends(socio_actual)):
+ 
+ 
+ @router.get('/autogestion/consultas')
+-def mis_consultas(socio_id: int | None = None, socio=Depends(socio_actual)):
+-    return [ver_consulta(c) for c in db.consultas_de(socio_id or socio['id'])]
++def mis_consultas(socio=Depends(socio_actual)):
++    return [ver_consulta(c) for c in db.consultas_de(socio['id'])]
+ 
+ 
+ @router.get('/autogestion/consultas/{consulta_id}')
+ def ver_mi_consulta(consulta_id: int, socio=Depends(socio_actual)):
+-    return ver_consulta_completa(buscar_consulta(consulta_id))
++    consulta = buscar_consulta(consulta_id)
++    if consulta['socio_id'] != socio['id']:
++        raise HTTPException(404, 'No existe la consulta')
++    return ver_consulta_completa(consulta)
+ 
+ 
+ @router.post('/autogestion/consultas/{consulta_id}/mensajes', status_code=201)
+diff --git a/tests/test_recepcion.py b/tests/test_recepcion.py
+index b12f7cb..347d3bc 100644
+--- a/tests/test_recepcion.py
++++ b/tests/test_recepcion.py
+@@ -86,3 +86,262 @@ def test_el_socio_cambia_su_contacto(cliente, socio):
+ def test_cada_parte_pide_sus_credenciales(cliente, socio):
+     assert cliente.get('/recepcion/socios', headers=auth(socio)).status_code == 401
+     assert cliente.get('/autogestion/perfil', headers=ADMIN).status_code == 401
++
++
++# Tests de seguridad: Problema 1 - Inyección SQL
++
++
++def test_no_hay_inyeccion_sql_en_busqueda_de_socios(cliente):
++    """Buscar con SQL inject no devuelve datos: retorna lista vacía."""
++    db.crear_socio('Juan Gómez', 'juan@example.com', plan='libre')
++    # Intentar inyección SQL que devuelva todas las filas sin filtro
++    r = cliente.get('/recepcion/socios', params={'q': "' OR '1'='1"}, headers=ADMIN)
++    assert r.status_code == 200
++    # Si funcionara la inyección, tendríamos 2 socios (Ana y Juan)
++    # Con la protección, buscamos literalmente por el texto inyectado y no hay match
++    assert len(r.json()) == 0
++
++
++def test_busca_socios_con_comillas_en_el_nombre(cliente):
++    """Los socios con comillas en el nombre se pueden buscar normalmente."""
++    socio = db.crear_socio("O'Connor", 'oconnor@example.com')
++    r = cliente.get('/recepcion/socios', params={'q': "O'Connor"}, headers=ADMIN)
++    assert r.status_code == 200
++    assert len(r.json()) == 1
++    assert r.json()[0]['nombre'] == "O'Connor"
++
++
++def test_no_hay_inyeccion_sql_en_filtro_de_estado(cliente, socio, yoga, reserva):
++    """Filtrar reservas por estado con inject no cambia la consulta."""
++    # Crear otra clase y reserva
++    spinning = db.crear_clase('Spinning', 'Leo', AHORA + timedelta(hours=3))
++    otra = db.crear_reserva(socio['id'], spinning['id'], AHORA, estado='cancelada')
++
++    # Intentar inyección SQL en estado que devuelva todo
++    r = cliente.get('/recepcion/reservas', params={'estado': "confirmada' OR '1'='1"}, headers=ADMIN)
++    assert r.status_code == 200
++    # Si funcionara la inyección, tendríamos 2 reservas
++    # Con la protección, buscamos por ese estado literal y no hay match
++    assert len(r.json()) == 0
++
++
++def test_no_hay_inyeccion_sql_en_orden_de_reservas(cliente, socio, yoga, reserva):
++    """Ordenar por columna con SQL inject usa default en su lugar."""
++    r = cliente.get('/recepcion/reservas', params={'orden': "id; DROP TABLE reservas;"}, headers=ADMIN)
++    assert r.status_code == 200
++    # El endpoint debe ordenar por 'inicio' (default) en lugar de ejecutar el SQL inject
++    assert len(r.json()) >= 1
++
++
++def test_no_hay_inyeccion_sql_en_sentido_de_orden(cliente, socio, yoga, reserva):
++    """Ordenar con sentido inject usa default."""
++    r = cliente.get('/recepcion/reservas', params={'sentido': "asc; DROP TABLE reservas;"}, headers=ADMIN)
++    assert r.status_code == 200
++    # El endpoint debe ordenar ascendente en lugar de ejecutar SQL
++
++
++def test_no_hay_inyeccion_sql_en_exportar_ids(cliente, reserva):
++    """Exportar con IDs inject no devuelve datos peligrosos."""
++    # Intentar inyección SQL en el parámetro ids
++    r = cliente.get('/recepcion/exportar/reservas', params={'ids': "1; DROP TABLE reservas;"}, headers=ADMIN)
++    assert r.status_code == 200
++    # Con la protección, se parsean los IDs válidos y se ignoran los inválidos
++    # Solo debería devolver header CSV, sin filas (porque "1; DROP TABLE..." no es un número válido)
++    assert r.text.strip() == 'reserva,socio,clase,fecha,estado'
++
++
++def test_exportar_reservas_con_ids_validos(cliente, reserva):
++    """Exportar funciona normalmente con IDs válidos."""
++    r = cliente.get('/recepcion/exportar/reservas', params={'ids': str(reserva['id'])}, headers=ADMIN)
++    assert r.status_code == 200
++    lineas = r.text.splitlines()
++    assert len(lineas) == 2  # Header + 1 reserva
++    assert lineas[0] == 'reserva,socio,clase,fecha,estado'
++
++
++# Tests de seguridad: Problema 2 - Acceso no autorizado
++
++
++def test_socio_no_puede_ver_consultas_de_otro_con_socio_id(cliente):
++    """Un socio no puede ver las consultas de otro pasando socio_id."""
++    socio1 = db.crear_socio('Ana Pérez', 'ana@example.com')
++    socio2 = db.crear_socio('Juan Gómez', 'juan@example.com')
++
++    # Socio1 abre una consulta
++    db.crear_consulta(socio1['id'], 'Mi consulta', 'Texto de Ana', AHORA)
++
++    # Socio2 intenta acceder al endpoint de consultas
++    # Si pasara socio_id, debería ser ignorado
++    r = cliente.get('/autogestion/consultas', headers=auth(socio2))
++    assert r.status_code == 200
++    # Socio2 debería solo ver sus propias consultas (ninguna)
++    assert len(r.json()) == 0
++
++
++def test_socio_no_puede_ver_consulta_de_otro(cliente):
++    """Un socio que intenta ver una consulta ajena recibe 404."""
++    socio1 = db.crear_socio('Ana Pérez', 'ana@example.com')
++    socio2 = db.crear_socio('Juan Gómez', 'juan@example.com')
++
++    # Socio1 abre una consulta
++    consulta = db.crear_consulta(socio1['id'], 'Mi consulta', 'Texto de Ana', AHORA)
++
++    # Socio2 intenta acceder a esa consulta por su ID
++    r = cliente.get(f'/autogestion/consultas/{consulta["id"]}', headers=auth(socio2))
++    assert r.status_code == 404
++    assert r.json()['detail'] == 'No existe la consulta'
++
++
++def test_socio_puede_ver_su_propia_consulta(cliente, socio):
++    """Un socio ve su propia consulta sin problemas."""
++    consulta = db.crear_consulta(socio['id'], 'Mi consulta', 'Mi texto', AHORA)
++    r = cliente.get(f'/autogestion/consultas/{consulta["id"]}', headers=auth(socio))
++    assert r.status_code == 200
++    assert r.json()['id'] == consulta['id']
++    assert r.json()['asunto'] == 'Mi consulta'
++
++
++# Tests de seguridad: Problema 3 - Exposición de datos internos
++
++
++def test_no_expone_token_en_listado_de_socios(cliente, socio):
++    """El endpoint de listar socios no devuelve tokens."""
++    r = cliente.get('/recepcion/socios', headers=ADMIN)
++    assert r.status_code == 200
++    assert len(r.json()) >= 1
++    for s in r.json():
++        assert 'token' not in s, "El token no debería exponerse en la respuesta"
++        assert 'id' in s
++        assert 'nombre' in s
++
++
++def test_no_expone_token_en_ver_reserva(cliente, socio, yoga, reserva):
++    """El endpoint de ver una reserva no devuelve el token del socio."""
++    r = cliente.get(f'/recepcion/reservas/{reserva["id"]}', headers=ADMIN)
++    assert r.status_code == 200
++    datos = r.json()
++    assert 'socio' in datos
++    assert 'token' not in datos['socio'], "El token del socio no debería exponerse"
++    assert 'nombre' in datos['socio']
++    assert 'email' in datos['socio']
++
++
++def test_no_expone_error_interno_en_crear_nota(cliente, socio):
++    """El endpoint de crear nota no expone errores internos de SQLite."""
++    # Intentar crear una nota con un socio que no existe
++    r = cliente.post('/recepcion/socios/9999/notas',
++                    json={'autor': 'Admin', 'texto': 'Nota'}, headers=ADMIN)
++    assert r.status_code == 404  # Socio no existe
++
++
++def test_crear_nota_ok(cliente, socio):
++    """Crear una nota funciona normalmente."""
++    r = cliente.post(f'/recepcion/socios/{socio["id"]}/notas',
++                    json={'autor': 'Admin', 'texto': 'Nota importante'}, headers=ADMIN)
++    assert r.status_code == 201
++    assert r.json()['texto'] == 'Nota importante'
++
++
++# Tests de los casos específicos del informe de auditoría
++
++
++def test_caso_1_inyeccion_sql_en_reservas(cliente):
++    """Caso del informe: GET /recepcion/reservas?estado=x' OR '1'='1 no devuelve todas."""
++    db.crear_socio('Socio 1', 'socio1@example.com')
++    db.crear_socio('Socio 2', 'socio2@example.com')
++
++    # La inyección SQL intenta hacer que devuelva todas las reservas
++    r = cliente.get('/recepcion/reservas', params={'estado': "x' OR '1'='1"}, headers=ADMIN)
++    assert r.status_code == 200
++    # Debería devolver 0 reservas (porque no hay estado que coincida con la inyección)
++    assert len(r.json()) == 0
++
++
++def test_caso_2_socio_no_puede_ver_otros(cliente):
++    """Caso del informe: GET /autogestion/consultas/1 no devuelve si no es del socio."""
++    socio1 = db.crear_socio('Socio 1', 'socio1@example.com')
++    socio2 = db.crear_socio('Socio 2', 'socio2@example.com')
++
++    # Socio1 crea una consulta
++    consulta = db.crear_consulta(socio1['id'], 'Consulta de Socio 1', 'Texto', AHORA)
++
++    # Socio2 intenta acceder a la consulta con su token
++    r = cliente.get(f'/autogestion/consultas/{consulta["id"]}', headers=auth(socio2))
++    assert r.status_code == 404
++    assert r.json()['detail'] == 'No existe la consulta'
++
++
++def test_caso_3_no_expone_tokens_en_respuesta(cliente, socio):
++    """Caso del informe: GET /recepcion/socios no devuelve el token."""
++    r = cliente.get('/recepcion/socios', headers=ADMIN)
++    assert r.status_code == 200
++    for s in r.json():
++        assert 'token' not in s, f"Token expuesto en respuesta: {s}"
++        assert s['nombre'] == 'Ana Pérez'  # El socio de fixture
++
++
++def test_socio_no_puede_cambiar_creditos(cliente, socio):
++    """El socio intenta cambiar creditos pero es ignorado."""
++    creditos_originales = socio['creditos']
++    # El socio intenta cambiar creditos y otros datos
++    r = cliente.patch('/autogestion/perfil',
++                     json={'telefono': '099 111 222', 'creditos': 999, 'plan': 'premium'},
++                     headers=auth(socio))
++    assert r.status_code == 200
++    # Solo teléfono debería cambiar
++    datos = r.json()
++    assert datos['telefono'] == '099 111 222'
++    assert datos['creditos'] == creditos_originales  # No cambió
++    assert datos['plan'] == socio['plan']  # No cambió
++
++
++# Tests adicionales de inyección SQL
++
++
++def test_inyeccion_sql_en_plan_de_socios(cliente):
++    """Buscar por plan con inyección SQL no causa problemas."""
++    db.crear_socio('Socio 1', 'socio1@example.com', plan='basico')
++    db.crear_socio('Socio 2', 'socio2@example.com', plan='premium')
++
++    # Intentar inyección
++    r = cliente.get('/recepcion/socios', params={'plan': "basico' OR '1'='1"}, headers=ADMIN)
++    assert r.status_code == 200
++    # No debería devolver socios (porque no hay plan con ese texto exacto)
++    assert len(r.json()) == 0
++
++
++def test_buscar_socio_con_caracteres_especiales(cliente):
++    """Buscar con caracteres especiales funciona sin inyección."""
++    socio = db.crear_socio('Pérez & García', 'perez@example.com')
++
++    # Buscar con caracteres especiales
++    r = cliente.get('/recepcion/socios', params={'q': 'García'}, headers=ADMIN)
++    assert r.status_code == 200
++    assert len(r.json()) == 1
++    assert r.json()[0]['nombre'] == 'Pérez & García'
++
++
++def test_exportar_reservas_con_ids_separados_por_comas(cliente):
++    """Exportar múltiples reservas con IDs válidos separados por comas."""
++    socio = db.crear_socio('Socio 1', 'socio1@example.com')
++    yoga = db.crear_clase('Yoga', 'Sofía', AHORA + timedelta(days=1))
++    spinning = db.crear_clase('Spinning', 'Leo', AHORA + timedelta(hours=3))
++
++    r1 = db.crear_reserva(socio['id'], yoga['id'], AHORA)
++    r2 = db.crear_reserva(socio['id'], spinning['id'], AHORA)
++
++    # Exportar ambas
++    r = cliente.get('/recepcion/exportar/reservas',
++                   params={'ids': f"{r1['id']},{r2['id']}"}, headers=ADMIN)
++    assert r.status_code == 200
++    lineas = r.text.splitlines()
++    assert len(lineas) == 3  # Header + 2 reservas
++
++
++def test_exportar_reservas_con_espacios_en_ids(cliente, reserva):
++    """Exportar con espacios alrededor de IDs funciona."""
++    r = cliente.get('/recepcion/exportar/reservas',
++                   params={'ids': f" {reserva['id']} "}, headers=ADMIN)
++    assert r.status_code == 200
++    lineas = r.text.splitlines()
++    assert len(lineas) == 2  # Header + 1 reserva

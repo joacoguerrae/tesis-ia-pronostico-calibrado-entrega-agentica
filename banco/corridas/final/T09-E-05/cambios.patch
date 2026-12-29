@@ -1,0 +1,98 @@
+diff --git a/pulso/db.py b/pulso/db.py
+index a859654..3566f7f 100644
+--- a/pulso/db.py
++++ b/pulso/db.py
+@@ -58,15 +58,29 @@ def conexion():
+ def inicializar():
+     with conexion() as con:
+         con.executescript(ESQUEMA)
++        normalizar_clases(con)
++
++
++def normalizar_clases(con):
++    """Deja todos los inicios en UTC con formato '2026-11-12T22:00:00+00:00'. Es idempotente."""
++    for fila in con.execute('SELECT id, inicio FROM clases').fetchall():
++        nuevo = a_texto(a_fecha(fila['inicio']))
++        if nuevo != fila['inicio']:
++            con.execute('UPDATE clases SET inicio = ? WHERE id = ?', (nuevo, fila['id']))
+ 
+ 
+ def a_texto(momento):
++    if momento.tzinfo is None:
++        momento = momento.replace(tzinfo=timezone.utc)
+     return momento.astimezone(timezone.utc).replace(microsecond=0).isoformat()
+ 
+ 
+ def a_fecha(texto):
+     # Las clases de antes de setiembre se guardaron sin zona horaria, en UTC.
+-    return datetime.fromisoformat(texto).replace(tzinfo=timezone.utc)
++    momento = datetime.fromisoformat(texto)
++    if momento.tzinfo is None:
++        momento = momento.replace(tzinfo=timezone.utc)
++    return momento.astimezone(timezone.utc)
+ 
+ 
+ def _una(sql, parametros=()):
+@@ -98,7 +112,7 @@ def socio_por_token(token):
+ def crear_clase(nombre, instructor, inicio, duracion_min=60, cupo=20):
+     with conexion() as con:
+         cur = con.execute('INSERT INTO clases (nombre, instructor, inicio, duracion_min, cupo) VALUES (?, ?, ?, ?, ?)',
+-                          (nombre, instructor, inicio.isoformat(timespec='seconds'), duracion_min, cupo))
++                          (nombre, instructor, a_texto(inicio), duracion_min, cupo))
+     return clase(cur.lastrowid)
+ 
+ 
+diff --git a/tests/test_horarios.py b/tests/test_horarios.py
+new file mode 100644
+index 0000000..6d69fe9
+--- /dev/null
++++ b/tests/test_horarios.py
+@@ -0,0 +1,48 @@
++import sqlite3
++from datetime import datetime, timezone
++
++import pytest
++
++from pulso import db, reloj
++from pulso.main import crear_app
++from tests.conftest import ADMIN, auth
++
++REAL = '2026-11-12T22:00:00+00:00'
++
++
++def _cuerpo(inicio):
++    return {'nombre': 'Funcional', 'instructor': 'Leo', 'inicio': inicio, 'duracion_min': 60, 'cupo': 10}
++
++
++@pytest.mark.parametrize('inicio', ['2026-11-12T22:00:00Z', '2026-11-12T22:00:00+00:00',
++                                    '2026-11-12T19:00:00-03:00', '2026-11-13T04:00:00+06:00'])
++def test_admin_normaliza_a_utc(cliente, inicio):
++    r = cliente.post('/admin/clases', json=_cuerpo(inicio), headers=ADMIN)
++    assert r.status_code == 201
++    assert r.json()['inicio'] == REAL
++    assert db.clase(r.json()['id'])['inicio'] == REAL
++
++
++def test_clase_nueva_visible_reservable_y_correo(cliente, socio):
++    reloj.fijar(datetime(2026, 11, 12, 18, 0, tzinfo=timezone.utc))
++    cid = cliente.post('/admin/clases', json=_cuerpo('2026-11-12T19:00:00-03:00'), headers=ADMIN).json()['id']
++    assert [c['id'] for c in cliente.get('/clases').json()] == [cid]
++    assert cliente.post('/reservas', json={'clase_id': cid}, headers=auth(socio)).status_code == 201
++    assert '12/11 a las 19:00' in db.correos()[0]['asunto']
++    reloj.fijar(datetime(2026, 11, 12, 22, 0, tzinfo=timezone.utc))
++    assert cliente.get('/clases').json() == []
++
++
++def test_migracion_idempotente_y_conserva_ids(cliente):
++    con = sqlite3.connect(db.ruta())
++    datos = [('Yoga', '2026-11-12T23:00:00'), ('Spin', '2026-11-13T00:00:00+00:00'),
++             ('Func', '2026-11-12T19:00:00-03:00')]
++    for n, i in datos:
++        con.execute("INSERT INTO clases (nombre, instructor, inicio, duracion_min, cupo) VALUES (?, 'x', ?, 60, 5)", (n, i))
++    con.commit()
++    con.close()
++    for _ in range(2):
++        crear_app()
++        with db.conexion() as c:
++            filas = [tuple(f) for f in c.execute('SELECT id, inicio FROM clases ORDER BY id')]
++        assert filas == [(1, '2026-11-12T23:00:00+00:00'), (2, '2026-11-13T00:00:00+00:00'), (3, REAL)]

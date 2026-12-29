@@ -1,0 +1,186 @@
+diff --git a/README.md b/README.md
+index 5e8695a..6e7df40 100644
+--- a/README.md
++++ b/README.md
+@@ -30,7 +30,7 @@ python -m pytest
+ 
+ | Método | Ruta | Qué hace |
+ |---|---|---|
+-| GET | `/clases` | Clases que todavía no empezaron, ordenadas por inicio, con `lugares_libres`. |
++| GET | `/clases` | Clases que todavía no empezaron, ordenadas por inicio, con `lugares_libres`. Filtros opcionales: `desde`, `hasta` (`YYYY-MM-DD`, día de Montevideo, inclusivos), `instructor` (nombre exacto, sin mayúsculas), `con_lugar`. Paginado con `pagina` (desde 1) y `por_pagina` (1–50, por defecto 20). El total sin paginar va en el header `X-Total`. |
+ | GET | `/clases/{id}` | Una clase. |
+ | POST | `/admin/clases` | Crea una clase (admin). |
+ | POST | `/reservas` | Reserva una clase: descuenta un crédito y manda el correo de confirmación. |
+diff --git a/pulso/main.py b/pulso/main.py
+index 039212d..018e6c8 100644
+--- a/pulso/main.py
++++ b/pulso/main.py
+@@ -1,6 +1,8 @@
+ import os
++import re
++from datetime import date
+ 
+-from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException
++from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Response
+ from pydantic import AwareDatetime, BaseModel, Field
+ 
+ from pulso import correo, db, reloj
+@@ -30,10 +32,49 @@ def ver_reserva(reserva):
+     return {k: reserva[k] for k in ('id', 'clase_id', 'estado', 'creada')}
+ 
+ 
++def parsear_dia(texto, nombre):
++    if texto is None:
++        return None
++    if not re.fullmatch(r'\d{4}-\d{2}-\d{2}', texto):
++        raise HTTPException(422, f'{nombre} debe tener el formato YYYY-MM-DD')
++    try:
++        return date.fromisoformat(texto)
++    except ValueError:
++        raise HTTPException(422, f'{nombre} no es una fecha válida')
++
++
+ @router.get('/clases')
+-def listar_clases():
++def listar_clases(response: Response, desde: str | None = None, hasta: str | None = None,
++                  instructor: str | None = None, con_lugar: bool = False,
++                  pagina: int = Query(1, ge=1), por_pagina: int = Query(20, ge=1, le=50)):
++    dia_desde = parsear_dia(desde, 'desde')
++    dia_hasta = parsear_dia(hasta, 'hasta')
++    if dia_desde and dia_hasta and dia_desde > dia_hasta:
++        raise HTTPException(422, 'desde no puede ser posterior a hasta')
+     ahora = reloj.ahora()
+-    return [ver_clase(c) for c in db.clases() if db.a_fecha(c['inicio']) > ahora]
++    buscado = instructor.casefold() if instructor is not None else None
++    resultado = []
++    for c in db.clases():
++        inicio = db.a_fecha(c['inicio'])
++        if inicio <= ahora:
++            continue
++        dia = inicio.astimezone(reloj.MONTEVIDEO).date()
++        if (dia_desde and dia < dia_desde) or (dia_hasta and dia > dia_hasta):
++            continue
++        if buscado is not None and c['instructor'].casefold() != buscado:
++            continue
++        resultado.append(c)
++    # Solo se calculan los lugares libres cuando hace falta (filtro) o para la página pedida.
++    if con_lugar:
++        resultado = [ver_clase(c) for c in resultado]
++        resultado = [c for c in resultado if c['lugares_libres'] > 0]
++        total = len(resultado)
++        pagina_clases = resultado[(pagina - 1) * por_pagina:pagina * por_pagina]
++    else:
++        total = len(resultado)
++        pagina_clases = [ver_clase(c) for c in resultado[(pagina - 1) * por_pagina:pagina * por_pagina]]
++    response.headers['X-Total'] = str(total)
++    return pagina_clases
+ 
+ 
+ @router.get('/clases/{clase_id}')
+diff --git a/tests/test_filtros_clases.py b/tests/test_filtros_clases.py
+new file mode 100644
+index 0000000..03dd0a7
+--- /dev/null
++++ b/tests/test_filtros_clases.py
+@@ -0,0 +1,101 @@
++from datetime import datetime, timedelta, timezone
++
++import pytest
++from conftest import AHORA
++from pulso import db
++
++
++def utc(*args):
++    return datetime(*args, tzinfo=timezone.utc)
++
++
++def nombres(r):
++    return [c['nombre'] for c in r.json()]
++
++
++def test_sin_parametros_total_y_formato(cliente):
++    db.crear_clase('A', 'Leo', AHORA + timedelta(hours=1))
++    r = cliente.get('/clases')
++    assert r.status_code == 200
++    assert r.headers['X-Total'] == '1'
++    assert r.json()[0]['lugares_libres'] == 20
++
++
++def test_desde_hasta_en_hora_de_montevideo_e_inclusivos(cliente):
++    db.crear_clase('antes', 'Leo', utc(2026, 11, 12, 2, 59))    # 11/11 23:59 en Montevideo
++    db.crear_clase('dia12', 'Leo', utc(2026, 11, 12, 3, 0))     # 12/11 00:00
++    db.crear_clase('noche12', 'Leo', utc(2026, 11, 13, 2, 59))  # 12/11 23:59
++    db.crear_clase('dia13', 'Leo', utc(2026, 11, 13, 3, 0))     # 13/11 00:00
++    r = cliente.get('/clases', params={'desde': '2026-11-12', 'hasta': '2026-11-12'})
++    assert nombres(r) == ['dia12', 'noche12']
++    assert r.headers['X-Total'] == '2'
++    assert nombres(cliente.get('/clases', params={'desde': '2026-11-13'})) == ['dia13']
++    assert nombres(cliente.get('/clases', params={'hasta': '2026-11-11'})) == ['antes']
++
++
++def test_instructor_exacto_sin_mayusculas(cliente):
++    db.crear_clase('A', 'Leo', AHORA + timedelta(hours=1))
++    db.crear_clase('B', 'Leonardo', AHORA + timedelta(hours=2))
++    db.crear_clase('C', 'LEO', AHORA + timedelta(hours=3))
++    assert nombres(cliente.get('/clases', params={'instructor': 'leo'})) == ['A', 'C']
++
++
++def test_con_lugar(cliente):
++    llena = db.crear_clase('llena', 'Leo', AHORA + timedelta(hours=1), cupo=1)
++    db.crear_clase('libre', 'Leo', AHORA + timedelta(hours=2))
++    otro = db.crear_socio('Juan', 'juan@example.com')
++    db.crear_reserva(otro['id'], llena['id'], AHORA)
++    r = cliente.get('/clases', params={'con_lugar': 'true'})
++    assert nombres(r) == ['libre']
++    assert r.headers['X-Total'] == '1'
++    assert nombres(cliente.get('/clases', params={'con_lugar': 'false'})) == ['llena', 'libre']
++
++
++def test_clases_empezadas_no_se_listan_con_filtros(cliente):
++    db.crear_clase('pasada', 'Leo', AHORA - timedelta(hours=1))
++    r = cliente.get('/clases', params={'desde': '2026-11-01'})
++    assert r.json() == [] and r.headers['X-Total'] == '0'
++
++
++def test_paginacion_y_orden_con_empate(cliente):
++    inicio = AHORA + timedelta(hours=1)
++    for i in range(5):
++        db.crear_clase(f'c{i}', 'Leo', inicio)
++    r = cliente.get('/clases', params={'pagina': 2, 'por_pagina': 2})
++    assert nombres(r) == ['c2', 'c3']
++    assert r.headers['X-Total'] == '5'
++    assert nombres(cliente.get('/clases', params={'pagina': 3, 'por_pagina': 2})) == ['c4']
++    r = cliente.get('/clases', params={'pagina': 9, 'por_pagina': 2})
++    assert r.status_code == 200 and r.json() == [] and r.headers['X-Total'] == '5'
++
++
++def test_pagina_por_defecto_es_20(cliente):
++    for i in range(25):
++        db.crear_clase(f'c{i}', 'Leo', AHORA + timedelta(hours=1, minutes=i))
++    r = cliente.get('/clases')
++    assert len(r.json()) == 20 and r.headers['X-Total'] == '25'
++
++
++def test_filtros_y_paginas_combinados(cliente):
++    for i in range(5):
++        db.crear_clase(f'l{i}', 'Leo', utc(2026, 11, 12, 15, i))
++    db.crear_clase('otro', 'Sofía', utc(2026, 11, 12, 16))
++    r = cliente.get('/clases', params={'desde': '2026-11-12', 'hasta': '2026-11-14', 'instructor': 'leo',
++                                       'con_lugar': 'true', 'pagina': 2, 'por_pagina': 2})
++    assert nombres(r) == ['l2', 'l3']
++    assert r.headers['X-Total'] == '5'
++
++
++@pytest.mark.parametrize('params', [
++    {'pagina': 0}, {'pagina': -1}, {'por_pagina': 0}, {'por_pagina': 51}, {'pagina': 'x'},
++    {'desde': '12/11/2026'}, {'hasta': '2026-1-5'}, {'desde': '20261112'}, {'desde': '2026-13-40'},
++    {'desde': '2026-11-14', 'hasta': '2026-11-12'}, {'con_lugar': 'quizas'},
++])
++def test_parametros_invalidos_422(cliente, params):
++    assert cliente.get('/clases', params=params).status_code == 422
++
++
++def test_limites_validos(cliente):
++    assert cliente.get('/clases', params={'por_pagina': 1}).status_code == 200
++    assert cliente.get('/clases', params={'por_pagina': 50}).status_code == 200
++    assert cliente.get('/clases', params={'desde': '2026-11-12', 'hasta': '2026-11-12'}).status_code == 200

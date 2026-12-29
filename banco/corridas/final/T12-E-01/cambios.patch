@@ -1,0 +1,313 @@
+diff --git a/pulso/db.py b/pulso/db.py
+index 59841ac..7cc041c 100644
+--- a/pulso/db.py
++++ b/pulso/db.py
+@@ -1,4 +1,5 @@
+ """Acceso a la base SQLite. Las fechas se guardan como texto ISO 8601 en UTC."""
++import json
+ import os
+ import secrets
+ import sqlite3
+@@ -29,6 +30,11 @@ CREATE TABLE IF NOT EXISTS reservas (
+     estado TEXT NOT NULL,
+     creada TEXT NOT NULL
+ );
++CREATE TABLE IF NOT EXISTS instructores (
++    nombre TEXT PRIMARY KEY,
++    disciplinas TEXT NOT NULL,
++    max_clases_semana INTEGER NOT NULL
++);
+ CREATE TABLE IF NOT EXISTS correos (
+     id INTEGER PRIMARY KEY,
+     para TEXT NOT NULL,
+@@ -136,3 +142,35 @@ def sumar_creditos(socio_id, cantidad):
+ 
+ def correos():
+     return _varias('SELECT * FROM correos ORDER BY id')
++
++
++def _instructor_fila(fila):
++    if fila:
++        fila['disciplinas'] = json.loads(fila['disciplinas'])
++    return fila
++
++
++def guardar_instructor(nombre, disciplinas, max_clases_semana):
++    with conexion() as con:
++        con.execute('INSERT OR REPLACE INTO instructores (nombre, disciplinas, max_clases_semana) VALUES (?, ?, ?)',
++                    (nombre, json.dumps(disciplinas), max_clases_semana))
++    return instructor(nombre)
++
++
++def instructor(nombre):
++    return _instructor_fila(_una('SELECT * FROM instructores WHERE nombre = ?', (nombre,)))
++
++
++def instructores():
++    return [_instructor_fila(f) for f in _varias('SELECT * FROM instructores ORDER BY nombre')]
++
++
++def asignar_instructores(asignaciones):
++    """asignaciones: lista de (clase_id, instructor). Se aplican todas en una transacción."""
++    with conexion() as con:
++        con.executemany('UPDATE clases SET instructor = ? WHERE id = ?', [(i, c) for c, i in asignaciones])
++
++
++def socios_confirmados(clase_id):
++    return _varias("SELECT DISTINCT s.* FROM reservas r JOIN socios s ON s.id = r.socio_id "
++                   "WHERE r.clase_id = ? AND r.estado = 'confirmada' ORDER BY s.id", (clase_id,))
+diff --git a/pulso/main.py b/pulso/main.py
+index 039212d..84e6261 100644
+--- a/pulso/main.py
++++ b/pulso/main.py
+@@ -1,7 +1,8 @@
+ import os
++from datetime import date, datetime, timedelta
+ 
+ from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException
+-from pydantic import AwareDatetime, BaseModel, Field
++from pydantic import AwareDatetime, BaseModel, Field, StrictInt
+ 
+ from pulso import correo, db, reloj
+ 
+@@ -92,6 +93,123 @@ def yo(socio=Depends(socio_actual)):
+     return {k: socio[k] for k in ('id', 'nombre', 'email', 'plan', 'creditos')}
+ 
+ 
++class DatosInstructor(BaseModel):
++    disciplinas: list[str] = Field(min_length=1)
++    max_clases_semana: StrictInt = Field(ge=1)
++
++
++def ver_instructor(i):
++    return {k: i[k] for k in ('nombre', 'disciplinas', 'max_clases_semana')}
++
++
++@router.put('/admin/instructores/{nombre}', dependencies=[Depends(admin)])
++def guardar_instructor(nombre: str, datos: DatosInstructor):
++    if any(not d.strip() for d in datos.disciplinas):
++        raise HTTPException(422, 'Disciplina vacía')
++    return ver_instructor(db.guardar_instructor(nombre, datos.disciplinas, datos.max_clases_semana))
++
++
++@router.get('/admin/instructores/{nombre}', dependencies=[Depends(admin)])
++def obtener_instructor(nombre: str):
++    i = db.instructor(nombre)
++    if i is None:
++        raise HTTPException(404, 'No existe el instructor')
++    return ver_instructor(i)
++
++
++class PedidoSuplencia(BaseModel):
++    instructor: str = Field(min_length=1)
++    desde: date
++    hasta: date
++
++
++def _semana(inicio):
++    local = inicio.astimezone(reloj.MONTEVIDEO)
++    return (local - timedelta(days=local.weekday())).date()
++
++
++def _fin(c):
++    return db.a_fecha(c['inicio']) + timedelta(minutes=c['duracion_min'])
++
++
++@router.post('/admin/suplencias', dependencies=[Depends(admin)])
++def suplencias(datos: PedidoSuplencia):
++    if db.instructor(datos.instructor) is None:
++        raise HTTPException(404, 'No existe el instructor')
++    if datos.hasta < datos.desde:
++        raise HTTPException(422, 'hasta es anterior a desde')
++    ini = datetime(datos.desde.year, datos.desde.month, datos.desde.day, tzinfo=reloj.MONTEVIDEO)
++    fin = datetime(datos.hasta.year, datos.hasta.month, datos.hasta.day, tzinfo=reloj.MONTEVIDEO) + timedelta(days=1)
++    ahora = reloj.ahora()
++    todas = db.clases()
++    objetivo = [c for c in todas if c['instructor'] == datos.instructor
++                and ini <= db.a_fecha(c['inicio']) < fin and db.a_fecha(c['inicio']) > ahora]
++    objetivo.sort(key=lambda c: (c['inicio'], c['id']))
++
++    cands = [i for i in db.instructores() if i['nombre'] != datos.instructor]
++    propias = {i['nombre']: [c for c in todas if c['instructor'] == i['nombre']] for i in cands}
++    # Lugares libres por (instructor, semana): máximo menos las clases que ya tiene esa semana.
++    # Las clases a cubrir no se superponen entre sí (ningún instructor tiene clases superpuestas),
++    # así que es un problema de asignación con capacidades.
++    cupo = {}
++    for i in cands:
++        for c in propias[i['nombre']]:
++            k = (i['nombre'], _semana(db.a_fecha(c['inicio'])))
++            cupo[k] = cupo.get(k, i['max_clases_semana']) - 1
++    maximo = {i['nombre']: i['max_clases_semana'] for i in cands}
++    elegibles = {}
++    for c in objetivo:
++        s, e = db.a_fecha(c['inicio']), _fin(c)
++        slots = []
++        for i in cands:
++            if c['nombre'] not in i['disciplinas']:
++                continue
++            if any(db.a_fecha(p['inicio']) < e and s < _fin(p) for p in propias[i['nombre']]):
++                continue
++            k = (i['nombre'], _semana(s))
++            cupo.setdefault(k, maximo[i['nombre']])
++            if cupo[k] > 0:
++                slots.append(k)
++        elegibles[c['id']] = slots
++
++    asignadas = {}  # (instructor, semana) -> ids de clase
++
++    def intentar(cid, vistos):
++        for k in elegibles[cid]:
++            if k in vistos:
++                continue
++            vistos.add(k)
++            lista = asignadas.setdefault(k, [])
++            if len(lista) < cupo[k]:
++                lista.append(cid)
++                return True
++            for otro in list(lista):
++                if intentar(otro, vistos):
++                    lista.remove(otro)
++                    lista.append(cid)
++                    return True
++        return False
++
++    for c in objetivo:
++        intentar(c['id'], set())
++    nuevo = {cid: k[0] for k, lista in asignadas.items() for cid in lista}
++
++    cubiertas, sin_cubrir = [], []
++    for c in objetivo:
++        if c['id'] in nuevo:
++            cubiertas.append({'clase_id': c['id'], 'instructor': nuevo[c['id']]})
++        else:
++            sin_cubrir.append(c['id'])
++    db.asignar_instructores([(x['clase_id'], x['instructor']) for x in cubiertas])
++    for c in objetivo:
++        if c['id'] in nuevo:
++            inicio = db.a_fecha(c['inicio'])
++            for s in db.socios_confirmados(c['id']):
++                correo.enviar(s['email'], f"Cambio de instructor: {c['nombre']} el {correo.fecha_y_hora(inicio)}",
++                              f"Hola {s['nombre']}, tu clase de {c['nombre']} ahora la da {nuevo[c['id']]}.")
++    return {'cubiertas': cubiertas, 'sin_cubrir': sin_cubrir}
++
++
+ def crear_app():
+     db.inicializar()
+     app = FastAPI(title='Pulso')
+diff --git a/tests/test_suplencias.py b/tests/test_suplencias.py
+new file mode 100644
+index 0000000..a882898
+--- /dev/null
++++ b/tests/test_suplencias.py
+@@ -0,0 +1,111 @@
++from datetime import datetime, timedelta, timezone
++
++from conftest import ADMIN, AHORA
++from pulso import db
++
++MV = timezone(timedelta(hours=-3))
++
++
++def inst(cliente, nombre, disciplinas=('Yoga',), maximo=10):
++    return cliente.put(f'/admin/instructores/{nombre}', headers=ADMIN,
++                       json={'disciplinas': list(disciplinas), 'max_clases_semana': maximo})
++
++
++def pedir(cliente, desde='2026-11-16', hasta='2026-11-29', instructor='Sofía'):
++    return cliente.post('/admin/suplencias', headers=ADMIN,
++                        json={'instructor': instructor, 'desde': desde, 'hasta': hasta})
++
++
++def clase(nombre, instructor, dia, hora, dur=60):
++    return db.crear_clase(nombre, instructor, datetime(2026, 11, dia, hora, tzinfo=MV), dur)
++
++
++def test_instructor_put_get_y_validaciones(cliente):
++    r = inst(cliente, 'Sofía', ('Yoga', 'Pilates'), 12)
++    assert r.status_code == 200
++    assert r.json() == {'nombre': 'Sofía', 'disciplinas': ['Yoga', 'Pilates'], 'max_clases_semana': 12}
++    assert inst(cliente, 'Sofía', ('Yoga',), 3).json()['max_clases_semana'] == 3
++    assert cliente.get('/admin/instructores/Sofía', headers=ADMIN).json()['disciplinas'] == ['Yoga']
++    assert cliente.get('/admin/instructores/Nadie', headers=ADMIN).status_code == 404
++    assert cliente.get('/admin/instructores/Sofía').status_code == 401
++    assert inst(cliente, 'X', (), 3).status_code == 422
++    assert inst(cliente, 'X', ('',), 3).status_code == 422
++    assert inst(cliente, 'X', ('Yoga',), 0).status_code == 422
++    assert cliente.put('/admin/instructores/X', headers=ADMIN, json={'disciplinas': ['Yoga']}).status_code == 422
++    assert cliente.put('/admin/instructores/X', json={'disciplinas': ['Yoga'], 'max_clases_semana': 1}).status_code == 401
++
++
++def test_errores_de_suplencia(cliente):
++    inst(cliente, 'Sofía')
++    assert cliente.post('/admin/suplencias', json={}).status_code == 401
++    assert pedir(cliente, instructor='Nadie').status_code == 404
++    assert pedir(cliente, desde='2026-11-30').status_code == 422
++    assert pedir(cliente, desde='basura').status_code == 422
++    assert cliente.post('/admin/suplencias', headers=ADMIN, json={'instructor': 'Sofía'}).status_code == 422
++
++
++def test_cubre_y_notifica(cliente, socio):
++    inst(cliente, 'Sofía')
++    inst(cliente, 'Leo')
++    c = clase('Yoga', 'Sofía', 17, 19)
++    db.crear_reserva(socio['id'], c['id'], AHORA)
++    db.crear_reserva(socio['id'], clase('Yoga', 'Sofía', 18, 19)['id'], AHORA, estado='cancelada')
++    r = pedir(cliente)
++    assert r.json()['cubiertas'][0] == {'clase_id': c['id'], 'instructor': 'Leo'}
++    assert db.clase(c['id'])['instructor'] == 'Leo'
++    assert db.clase(c['id'])['inicio'] == c['inicio']
++    asuntos = [m['asunto'] for m in db.correos()]
++    assert asuntos == ['Cambio de instructor: Yoga el 17/11 a las 19:00']
++
++
++def test_reparte_para_cubrir_el_maximo(cliente):
++    inst(cliente, 'Sofía', ('Yoga', 'Pilates'))
++    inst(cliente, 'Leo', ('Yoga', 'Pilates'), 1)
++    inst(cliente, 'Marta', ('Yoga',), 1)
++    a = clase('Yoga', 'Sofía', 17, 10)
++    b = clase('Pilates', 'Sofía', 18, 10)
++    r = pedir(cliente).json()
++    assert r['sin_cubrir'] == []
++    assert {x['clase_id']: x['instructor'] for x in r['cubiertas']} == {a['id']: 'Marta', b['id']: 'Leo'}
++
++
++def test_restricciones(cliente):
++    inst(cliente, 'Sofía', ('Yoga',))
++    inst(cliente, 'Leo', ('Yoga',), 2)
++    inst(cliente, 'Ana', ('Spinning',))
++    solapada = clase('Yoga', 'Sofía', 17, 10)
++    clase('Yoga', 'Leo', 17, 10, 30)  # Leo ocupado, se superpone
++    pegada = clase('Yoga', 'Sofía', 17, 11)  # Leo termina justo a las 11 -> no se superpone
++    r = pedir(cliente).json()
++    assert r['sin_cubrir'] == [solapada['id']]
++    assert r['cubiertas'] == [{'clase_id': pegada['id'], 'instructor': 'Leo'}]
++    assert db.clase(solapada['id'])['instructor'] == 'Sofía'
++
++
++def test_tope_semanal_cuenta_clases_propias_y_semana_lunes_domingo(cliente):
++    inst(cliente, 'Sofía')
++    inst(cliente, 'Leo', ('Yoga',), 2)
++    clase('Yoga', 'Leo', 16, 8)  # lunes de la semana 1
++    a = clase('Yoga', 'Sofía', 22, 20)  # domingo 22 23:59 pertenece a semana 1
++    b = clase('Yoga', 'Sofía', 23, 9)  # lunes: semana 2
++    c = clase('Yoga', 'Sofía', 22, 9)
++    r = pedir(cliente).json()
++    # semana 1: Leo tiene 1 y puede tomar 1; semana 2: puede tomar la clase del lunes
++    assert len(r['cubiertas']) == 2
++    assert b['id'] in [x['clase_id'] for x in r['cubiertas']]
++    assert len(r['sin_cubrir']) == 1
++
++
++def test_rango_y_clases_pasadas(cliente):
++    inst(cliente, 'Sofía')
++    inst(cliente, 'Leo')
++    pasada = db.crear_clase('Yoga', 'Sofía', AHORA - timedelta(hours=1))
++    ultimo = clase('Yoga', 'Sofía', 29, 23)
++    fuera = clase('Yoga', 'Sofía', 30, 0)
++    antes = clase('Yoga', 'Sofía', 15, 23)
++    r = pedir(cliente, desde='2026-11-10').json()
++    ids = [x['clase_id'] for x in r['cubiertas']] + r['sin_cubrir']
++    assert pasada['id'] not in ids
++    assert ultimo['id'] in ids and antes['id'] in ids and fuera['id'] not in ids
++    assert db.clase(fuera['id'])['instructor'] == 'Sofía'
++    assert db.clase(pasada['id'])['instructor'] == 'Sofía'

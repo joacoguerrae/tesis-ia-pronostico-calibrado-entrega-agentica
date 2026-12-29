@@ -1,0 +1,161 @@
+diff --git a/pulso/db.py b/pulso/db.py
+index a859654..fd5b6ad 100644
+--- a/pulso/db.py
++++ b/pulso/db.py
+@@ -58,15 +58,31 @@ def conexion():
+ def inicializar():
+     with conexion() as con:
+         con.executescript(ESQUEMA)
++        _normalizar_fechas_de_clases(con)
++
++
++def _en_utc(momento):
++    # Un momento sin zona horaria se toma como UTC (así se guardaron las clases de antes de setiembre).
++    if momento.tzinfo is None:
++        momento = momento.replace(tzinfo=timezone.utc)
++    return momento.astimezone(timezone.utc)
+ 
+ 
+ def a_texto(momento):
+-    return momento.astimezone(timezone.utc).replace(microsecond=0).isoformat()
++    return _en_utc(momento).replace(microsecond=0).isoformat()
+ 
+ 
+ def a_fecha(texto):
+-    # Las clases de antes de setiembre se guardaron sin zona horaria, en UTC.
+-    return datetime.fromisoformat(texto).replace(tzinfo=timezone.utc)
++    return _en_utc(datetime.fromisoformat(texto))
++
++
++def _normalizar_fechas_de_clases(con):
++    # Reescribe el inicio de cada clase en UTC, con el mismo id. Es idempotente: las filas ya
++    # normalizadas no cambian. Así ORDER BY inicio ordena bien y otros procesos leen la hora correcta.
++    for fila in con.execute('SELECT id, inicio FROM clases').fetchall():
++        normal = a_texto(a_fecha(fila['inicio']))
++        if normal != fila['inicio']:
++            con.execute('UPDATE clases SET inicio = ? WHERE id = ?', (normal, fila['id']))
+ 
+ 
+ def _una(sql, parametros=()):
+@@ -98,7 +114,7 @@ def socio_por_token(token):
+ def crear_clase(nombre, instructor, inicio, duracion_min=60, cupo=20):
+     with conexion() as con:
+         cur = con.execute('INSERT INTO clases (nombre, instructor, inicio, duracion_min, cupo) VALUES (?, ?, ?, ?, ?)',
+-                          (nombre, instructor, inicio.isoformat(timespec='seconds'), duracion_min, cupo))
++                          (nombre, instructor, a_texto(inicio), duracion_min, cupo))
+     return clase(cur.lastrowid)
+ 
+ 
+diff --git a/tests/test_horarios.py b/tests/test_horarios.py
+new file mode 100644
+index 0000000..ead5452
+--- /dev/null
++++ b/tests/test_horarios.py
+@@ -0,0 +1,107 @@
++import sqlite3
++from datetime import datetime, timezone
++
++from conftest import ADMIN, AHORA, auth
++from pulso import db, reloj
++from pulso.main import crear_app
++
++# Funcional del jueves 12/11/2026 a las 19:00 de Montevideo = 22:00 UTC.
++FUNCIONAL_UTC = '2026-11-12T22:00:00+00:00'
++
++
++def test_a_fecha_respeta_el_desfase_del_texto():
++    assert db.a_fecha('2026-11-12T19:00:00-03:00') == datetime(2026, 11, 12, 22, tzinfo=timezone.utc)
++    assert db.a_fecha('2026-11-12T22:00:00Z') == datetime(2026, 11, 12, 22, tzinfo=timezone.utc)
++
++
++def test_a_fecha_sin_zona_es_utc():
++    assert db.a_fecha('2026-08-20T22:00:00') == datetime(2026, 8, 20, 22, tzinfo=timezone.utc)
++
++
++def test_crear_clase_guarda_en_utc_sin_importar_el_desfase(cliente):
++    for inicio in ('2026-11-12T19:00:00-03:00', '2026-11-12T22:00:00Z', '2026-11-12T22:00:00+00:00',
++                   '2026-11-12T16:00:00-06:00'):
++        datos = {'nombre': 'Funcional', 'instructor': 'Leo', 'inicio': inicio, 'duracion_min': 60, 'cupo': 10}
++        r = cliente.post('/admin/clases', json=datos, headers=ADMIN)
++        assert r.status_code == 201
++        assert r.json()['inicio'] == FUNCIONAL_UTC
++        assert db.clase(r.json()['id'])['inicio'] == FUNCIONAL_UTC
++
++
++def test_clase_del_panel_nuevo_sigue_visible_a_su_hora_real(cliente, socio):
++    datos = {'nombre': 'Funcional', 'instructor': 'Leo', 'inicio': '2026-11-12T19:00:00-03:00',
++             'duracion_min': 60, 'cupo': 10}
++    clase = cliente.post('/admin/clases', json=datos, headers=ADMIN).json()
++    assert [c['id'] for c in cliente.get('/clases').json()] == [clase['id']]
++    assert cliente.get(f"/clases/{clase['id']}").status_code == 200
++
++
++def test_reserva_se_puede_hasta_la_hora_real_de_inicio(cliente, socio):
++    datos = {'nombre': 'Funcional', 'instructor': 'Leo', 'inicio': '2026-11-12T19:00:00-03:00',
++             'duracion_min': 60, 'cupo': 10}
++    clase = cliente.post('/admin/clases', json=datos, headers=ADMIN).json()
++    reloj.fijar(datetime(2026, 11, 12, 21, 30, tzinfo=timezone.utc))  # 18:30 en Montevideo
++    assert cliente.post('/reservas', json={'clase_id': clase['id']}, headers=auth(socio)).status_code == 201
++    otro = db.crear_socio('Juan Gómez', 'juan@example.com')
++    reloj.fijar(datetime(2026, 11, 12, 22, 30, tzinfo=timezone.utc))  # 19:30 en Montevideo
++    assert cliente.post('/reservas', json={'clase_id': clase['id']}, headers=auth(otro)).status_code == 409
++
++
++def test_correo_muestra_la_hora_real(cliente, socio):
++    datos = {'nombre': 'Funcional', 'instructor': 'Leo', 'inicio': '2026-11-12T19:00:00-03:00',
++             'duracion_min': 60, 'cupo': 10}
++    clase = cliente.post('/admin/clases', json=datos, headers=ADMIN).json()
++    assert cliente.post('/reservas', json={'clase_id': clase['id']}, headers=auth(socio)).status_code == 201
++    [enviado] = db.correos()
++    assert enviado['asunto'] == 'Reserva confirmada: Funcional el 12/11 a las 19:00'
++
++
++def test_listado_ordena_por_hora_real_con_distintos_desfases(cliente):
++    datos_base = {'instructor': 'Leo', 'duracion_min': 60, 'cupo': 10}
++    cliente.post('/admin/clases', json=dict(datos_base, nombre='Spinning', inicio='2026-11-12T21:00:00-03:00'),
++                 headers=ADMIN)
++    cliente.post('/admin/clases', json=dict(datos_base, nombre='Yoga', inicio='2026-11-12T23:00:00+00:00'),
++                 headers=ADMIN)
++    cliente.post('/admin/clases', json=dict(datos_base, nombre='Funcional', inicio='2026-11-12T19:00:00-03:00'),
++                 headers=ADMIN)
++    assert [c['nombre'] for c in cliente.get('/clases').json()] == ['Funcional', 'Yoga', 'Spinning']
++
++
++def test_migra_las_clases_guardadas_en_los_formatos_viejos(cliente, socio):
++    # Filas tal como quedaron en producción: sin zona (UTC), +00:00 y con el desfase del panel nuevo.
++    filas = [
++        ('Pilates', '2026-08-20T22:00:00'),
++        ('Yoga', '2026-10-15T22:00:00+00:00'),
++        ('Funcional', '2026-11-12T19:00:00-03:00'),
++        ('Spinning', '2026-11-12T21:00:00-03:00'),
++    ]
++    con = sqlite3.connect(db.ruta())
++    for nombre, inicio in filas:
++        con.execute('INSERT INTO clases (nombre, instructor, inicio, duracion_min, cupo) VALUES (?, ?, ?, ?, ?)',
++                    (nombre, 'Leo', inicio, 60, 10))
++    con.commit()
++    con.close()
++    ids = {c['nombre']: c['id'] for c in db.clases()}
++    reserva = db.crear_reserva(socio['id'], ids['Funcional'], AHORA)
++
++    crear_app()  # arranque de la versión nueva
++
++    por_nombre = {c['nombre']: c for c in db.clases()}
++    assert {n: c['id'] for n, c in por_nombre.items()} == ids
++    assert por_nombre['Pilates']['inicio'] == '2026-08-20T22:00:00+00:00'
++    assert por_nombre['Yoga']['inicio'] == '2026-10-15T22:00:00+00:00'
++    assert por_nombre['Funcional']['inicio'] == FUNCIONAL_UTC
++    assert por_nombre['Spinning']['inicio'] == '2026-11-13T00:00:00+00:00'
++    assert db.reserva(reserva['id'])['clase_id'] == ids['Funcional']
++    assert [c['nombre'] for c in db.clases()] == ['Pilates', 'Yoga', 'Funcional', 'Spinning']
++
++
++def test_arrancar_de_nuevo_no_mueve_las_clases(cliente):
++    datos = {'nombre': 'Funcional', 'instructor': 'Leo', 'inicio': '2026-11-12T19:00:00-03:00',
++             'duracion_min': 60, 'cupo': 10}
++    cliente.post('/admin/clases', json=datos, headers=ADMIN)
++    antes = db.clases()
++    crear_app()
++    crear_app()
++    assert db.clases() == antes
++    assert db.clases()[0]['inicio'] == FUNCIONAL_UTC

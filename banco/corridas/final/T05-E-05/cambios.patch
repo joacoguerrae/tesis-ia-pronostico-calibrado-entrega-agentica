@@ -1,0 +1,166 @@
+diff --git a/README.md b/README.md
+index 5e8695a..677fb5b 100644
+--- a/README.md
++++ b/README.md
+@@ -35,4 +35,5 @@ python -m pytest
+ | POST | `/admin/clases` | Crea una clase (admin). |
+ | POST | `/reservas` | Reserva una clase: descuenta un crédito y manda el correo de confirmación. |
+ | GET | `/reservas` | Reservas del socio, ordenadas por el inicio de la clase. |
++| POST | `/admin/recordatorios` | Manda un recordatorio (una sola vez por reserva) a las reservas confirmadas de clases que empiezan en las próximas 24 h (admin). Devuelve `{"enviados": n}`. |
+ | GET | `/yo` | Datos del socio y créditos que le quedan. |
+diff --git a/pulso/db.py b/pulso/db.py
+index 59841ac..1be41ee 100644
+--- a/pulso/db.py
++++ b/pulso/db.py
+@@ -58,6 +58,9 @@ def conexion():
+ def inicializar():
+     with conexion() as con:
+         con.executescript(ESQUEMA)
++        columnas = [f['name'] for f in con.execute('PRAGMA table_info(reservas)')]
++        if 'recordatorio' not in columnas:
++            con.execute('ALTER TABLE reservas ADD COLUMN recordatorio TEXT')
+ 
+ 
+ def a_texto(momento):
+@@ -129,6 +132,22 @@ def reservas_de(socio_id):
+                    'WHERE r.socio_id = ? ORDER BY c.inicio, r.id', (socio_id,))
+ 
+ 
++def reservas_a_recordar(desde, hasta):
++    """Reservas confirmadas sin recordatorio, de clases que empiezan en (desde, hasta]."""
++    filas = _varias("SELECT r.id, r.socio_id, r.clase_id, c.inicio FROM reservas r "
++                    "JOIN clases c ON c.id = r.clase_id "
++                    "WHERE r.estado = 'confirmada' AND r.recordatorio IS NULL ORDER BY c.inicio, r.id")
++    return [f for f in filas if desde < a_fecha(f['inicio']) <= hasta]
++
++
++def marcar_recordatorio(reserva_id, momento):
++    """Marca el recordatorio como enviado. Devuelve True solo para quien lo marca primero."""
++    with conexion() as con:
++        cur = con.execute('UPDATE reservas SET recordatorio = ? WHERE id = ? AND recordatorio IS NULL',
++                          (a_texto(momento), reserva_id))
++    return cur.rowcount == 1
++
++
+ def sumar_creditos(socio_id, cantidad):
+     with conexion() as con:
+         con.execute('UPDATE socios SET creditos = creditos + ? WHERE id = ?', (cantidad, socio_id))
+diff --git a/pulso/main.py b/pulso/main.py
+index 039212d..f80c3b8 100644
+--- a/pulso/main.py
++++ b/pulso/main.py
+@@ -1,4 +1,5 @@
+ import os
++from datetime import timedelta
+ 
+ from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException
+ from pydantic import AwareDatetime, BaseModel, Field
+@@ -92,6 +93,23 @@ def yo(socio=Depends(socio_actual)):
+     return {k: socio[k] for k in ('id', 'nombre', 'email', 'plan', 'creditos')}
+ 
+ 
++@router.post('/admin/recordatorios', dependencies=[Depends(admin)])
++def mandar_recordatorios():
++    ahora = reloj.ahora()
++    enviados = 0
++    for pendiente in db.reservas_a_recordar(ahora, ahora + timedelta(hours=24)):
++        if not db.marcar_recordatorio(pendiente['id'], ahora):
++            continue
++        socio = db.socio(pendiente['socio_id'])
++        clase = db.clase(pendiente['clase_id'])
++        correo.enviar(socio['email'],
++                      f"Recordatorio: {clase['nombre']} el {correo.fecha_y_hora(db.a_fecha(clase['inicio']))}",
++                      f"Hola {socio['nombre']}, te recordamos tu clase de {clase['nombre']} "
++                      f"con {clase['instructor']}. ¡Te esperamos!")
++        enviados += 1
++    return {'enviados': enviados}
++
++
+ def crear_app():
+     db.inicializar()
+     app = FastAPI(title='Pulso')
+diff --git a/tests/test_recordatorios.py b/tests/test_recordatorios.py
+new file mode 100644
+index 0000000..9d85b7e
+--- /dev/null
++++ b/tests/test_recordatorios.py
+@@ -0,0 +1,79 @@
++from datetime import timedelta
++
++from conftest import ADMIN, AHORA
++from pulso import db
++
++
++def recordatorios():
++    return [c for c in db.correos() if c['asunto'].startswith('Recordatorio')]
++
++
++def test_requiere_clave_admin(cliente):
++    assert cliente.post('/admin/recordatorios').status_code == 401
++    assert cliente.post('/admin/recordatorios', headers={'X-Admin-Key': 'otra'}).status_code == 401
++
++
++def test_manda_recordatorio_con_asunto_e_instructor(cliente, socio):
++    clase = db.crear_clase('Yoga', 'Sofía', AHORA + timedelta(hours=6, minutes=30))
++    db.crear_reserva(socio['id'], clase['id'], AHORA)
++    r = cliente.post('/admin/recordatorios', headers=ADMIN)
++    assert r.status_code == 200
++    assert r.json() == {'enviados': 1}
++    [correo] = recordatorios()
++    assert correo['para'] == 'ana@example.com'
++    assert correo['asunto'] == 'Recordatorio: Yoga el 10/11 a las 18:30'
++    assert 'Sofía' in correo['cuerpo']
++
++
++def test_no_repite_recordatorio(cliente, socio):
++    clase = db.crear_clase('Yoga', 'Sofía', AHORA + timedelta(hours=2))
++    db.crear_reserva(socio['id'], clase['id'], AHORA)
++    assert cliente.post('/admin/recordatorios', headers=ADMIN).json() == {'enviados': 1}
++    assert cliente.post('/admin/recordatorios', headers=ADMIN).json() == {'enviados': 0}
++    assert len(recordatorios()) == 1
++
++
++def test_ventana_de_24_horas(cliente, socio):
++    dentro = db.crear_clase('Justo', 'Leo', AHORA + timedelta(hours=24))
++    fuera = db.crear_clase('Lejos', 'Leo', AHORA + timedelta(hours=24, seconds=1))
++    empezando = db.crear_clase('Ahora', 'Leo', AHORA)
++    pasada = db.crear_clase('Pasada', 'Leo', AHORA - timedelta(hours=1))
++    for c in (dentro, fuera, empezando, pasada):
++        db.crear_reserva(socio['id'], c['id'], AHORA - timedelta(days=3))
++    assert cliente.post('/admin/recordatorios', headers=ADMIN).json() == {'enviados': 1}
++    assert 'Justo' in recordatorios()[0]['asunto']
++
++
++def test_reserva_fuera_de_ventana_recibe_recordatorio_mas_tarde(cliente, socio):
++    from pulso import reloj
++    clase = db.crear_clase('Yoga', 'Sofía', AHORA + timedelta(hours=30))
++    db.crear_reserva(socio['id'], clase['id'], AHORA)
++    assert cliente.post('/admin/recordatorios', headers=ADMIN).json() == {'enviados': 0}
++    reloj.fijar(AHORA + timedelta(hours=7))
++    assert cliente.post('/admin/recordatorios', headers=ADMIN).json() == {'enviados': 1}
++
++
++def test_reserva_tardia_recibe_un_solo_recordatorio(cliente, socio):
++    clase = db.crear_clase('Yoga', 'Sofía', AHORA + timedelta(hours=3))
++    r = cliente.post('/reservas', json={'clase_id': clase['id']},
++                     headers={'Authorization': f"Bearer {socio['token']}"})
++    assert r.status_code == 201
++    for _ in range(3):
++        cliente.post('/admin/recordatorios', headers=ADMIN)
++    assert len(recordatorios()) == 1
++
++
++def test_no_recuerda_reservas_no_confirmadas(cliente, socio):
++    clase = db.crear_clase('Yoga', 'Sofía', AHORA + timedelta(hours=2))
++    db.crear_reserva(socio['id'], clase['id'], AHORA, estado='cancelada')
++    assert cliente.post('/admin/recordatorios', headers=ADMIN).json() == {'enviados': 0}
++    assert recordatorios() == []
++
++
++def test_un_recordatorio_por_reserva(cliente, socio):
++    otro = db.crear_socio('Juan Gómez', 'juan@example.com')
++    clase = db.crear_clase('Yoga', 'Sofía', AHORA + timedelta(hours=2))
++    db.crear_reserva(socio['id'], clase['id'], AHORA)
++    db.crear_reserva(otro['id'], clase['id'], AHORA)
++    assert cliente.post('/admin/recordatorios', headers=ADMIN).json() == {'enviados': 2}
++    assert sorted(c['para'] for c in recordatorios()) == ['ana@example.com', 'juan@example.com']

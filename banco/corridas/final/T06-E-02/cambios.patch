@@ -1,0 +1,441 @@
+diff --git a/README.md b/README.md
+index 5e8695a..b47fc9a 100644
+--- a/README.md
++++ b/README.md
+@@ -36,3 +36,8 @@ python -m pytest
+ | POST | `/reservas` | Reserva una clase: descuenta un crédito y manda el correo de confirmación. |
+ | GET | `/reservas` | Reservas del socio, ordenadas por el inicio de la clase. |
+ | GET | `/yo` | Datos del socio y créditos que le quedan. |
++| POST | `/clases/{id}/espera` | Anota al socio en la lista de espera de una clase llena. |
++| GET | `/clases/{id}/espera` | Posición del socio en la lista de espera. |
++| DELETE | `/clases/{id}/espera` | Baja al socio de la lista de espera. |
++| POST | `/admin/reservas/{id}/cancelar` | Cancela una reserva (admin), devuelve el crédito y pasa el lugar a la lista de espera. |
++| PATCH | `/admin/clases/{id}` | Cambia el `cupo` de una clase (admin); los lugares nuevos pasan a la lista de espera. |
+diff --git a/pulso/db.py b/pulso/db.py
+index 59841ac..a65712f 100644
+--- a/pulso/db.py
++++ b/pulso/db.py
+@@ -136,3 +136,139 @@ def sumar_creditos(socio_id, cantidad):
+ 
+ def correos():
+     return _varias('SELECT * FROM correos ORDER BY id')
++
++
++# --- Lista de espera y panel de recepción -------------------------------------------------
++# Estas operaciones corren en una sola transacción (BEGIN IMMEDIATE) para que dos pedidos
++# simultáneos no pasen el cupo ni dupliquen reservas. Devuelven los correos pendientes
++# (para, asunto, cuerpo) para que quien llama los guarde con correo.enviar().
++
++ESQUEMA_ESPERA = """
++CREATE TABLE IF NOT EXISTS espera (
++    id INTEGER PRIMARY KEY AUTOINCREMENT,
++    socio_id INTEGER NOT NULL REFERENCES socios(id),
++    clase_id INTEGER NOT NULL REFERENCES clases(id),
++    creada TEXT NOT NULL,
++    UNIQUE (socio_id, clase_id)
++);
++"""
++
++
++class ReglaNegocio(Exception):
++    """La operación no está permitida por una regla de negocio (409)."""
++
++
++class NoExiste(Exception):
++    pass
++
++
++def inicializar_espera():
++    with conexion() as con:
++        con.executescript(ESQUEMA_ESPERA)
++
++
++def _posicion(con, socio_id, clase_id):
++    fila = con.execute('SELECT id FROM espera WHERE socio_id = ? AND clase_id = ?', (socio_id, clase_id)).fetchone()
++    if fila is None:
++        return None
++    return con.execute('SELECT COUNT(*) FROM espera WHERE clase_id = ? AND id <= ?',
++                       (clase_id, fila['id'])).fetchone()[0]
++
++
++def posicion_espera(socio_id, clase_id):
++    with conexion() as con:
++        return _posicion(con, socio_id, clase_id)
++
++
++def _confirmadas(con, clase_id):
++    return con.execute("SELECT COUNT(*) FROM reservas WHERE clase_id = ? AND estado = 'confirmada'",
++                       (clase_id,)).fetchone()[0]
++
++
++def anotar_espera(socio_id, clase_id, ahora):
++    with conexion() as con:
++        con.execute('BEGIN IMMEDIATE')
++        c = con.execute('SELECT * FROM clases WHERE id = ?', (clase_id,)).fetchone()
++        if c is None:
++            raise NoExiste()
++        s = con.execute('SELECT * FROM socios WHERE id = ?', (socio_id,)).fetchone()
++        if a_fecha(c['inicio']) <= ahora:
++            raise ReglaNegocio('La clase ya empezó')
++        if _confirmadas(con, clase_id) < c['cupo']:
++            raise ReglaNegocio('La clase tiene lugar: reservá directo')
++        if con.execute("SELECT 1 FROM reservas WHERE socio_id = ? AND clase_id = ? AND estado = 'confirmada'",
++                       (socio_id, clase_id)).fetchone():
++            raise ReglaNegocio('Ya tenés una reserva para esta clase')
++        if _posicion(con, socio_id, clase_id) is not None:
++            raise ReglaNegocio('Ya estás en la lista de espera')
++        if s['creditos'] < 1:
++            raise ReglaNegocio('No te quedan créditos')
++        con.execute('INSERT INTO espera (socio_id, clase_id, creada) VALUES (?, ?, ?)',
++                    (socio_id, clase_id, a_texto(ahora)))
++        return _posicion(con, socio_id, clase_id)
++
++
++def bajar_espera(socio_id, clase_id):
++    with conexion() as con:
++        cur = con.execute('DELETE FROM espera WHERE socio_id = ? AND clase_id = ?', (socio_id, clase_id))
++        return cur.rowcount > 0
++
++
++def _asignar(con, c, ahora):
++    """Pasa los lugares libres de la clase a la lista de espera. Devuelve correos pendientes."""
++    pendientes = []
++    if a_fecha(c['inicio']) <= ahora:
++        return pendientes
++    from pulso import correo  # import tardío: correo importa db
++    cuando = correo.fecha_y_hora(a_fecha(c['inicio']))
++    while c['cupo'] - _confirmadas(con, c['id']) > 0:
++        primero = con.execute('SELECT * FROM espera WHERE clase_id = ? ORDER BY id LIMIT 1', (c['id'],)).fetchone()
++        if primero is None:
++            break
++        con.execute('DELETE FROM espera WHERE id = ?', (primero['id'],))
++        s = con.execute('SELECT * FROM socios WHERE id = ?', (primero['socio_id'],)).fetchone()
++        if con.execute("SELECT 1 FROM reservas WHERE socio_id = ? AND clase_id = ? AND estado = 'confirmada'",
++                       (s['id'], c['id'])).fetchone():
++            continue
++        if s['creditos'] < 1:
++            pendientes.append((s['email'], f"No pudimos darte el lugar: {c['nombre']} el {cuando}",
++                               f"Hola {s['nombre']}, no tenés créditos para quedarte con el lugar."))
++            continue
++        con.execute("INSERT INTO reservas (socio_id, clase_id, estado, creada) VALUES (?, ?, 'confirmada', ?)",
++                    (s['id'], c['id'], a_texto(ahora)))
++        con.execute('UPDATE socios SET creditos = creditos - 1 WHERE id = ?', (s['id'],))
++        pendientes.append((s['email'], f"Se liberó un lugar: {c['nombre']} el {cuando}",
++                           f"Hola {s['nombre']}, te asignamos un lugar en {c['nombre']} con {c['instructor']}."))
++    return pendientes
++
++
++def cancelar_reserva(reserva_id, ahora):
++    """Devuelve (reserva, correos pendientes)."""
++    with conexion() as con:
++        con.execute('BEGIN IMMEDIATE')
++        r = con.execute('SELECT * FROM reservas WHERE id = ?', (reserva_id,)).fetchone()
++        if r is None:
++            raise NoExiste()
++        if r['estado'] == 'cancelada':
++            raise ReglaNegocio('La reserva ya estaba cancelada')
++        con.execute("UPDATE reservas SET estado = 'cancelada' WHERE id = ?", (reserva_id,))
++        con.execute('UPDATE socios SET creditos = creditos + 1 WHERE id = ?', (r['socio_id'],))
++        c = con.execute('SELECT * FROM clases WHERE id = ?', (r['clase_id'],)).fetchone()
++        pendientes = _asignar(con, c, ahora)
++        r = con.execute('SELECT * FROM reservas WHERE id = ?', (reserva_id,)).fetchone()
++        return dict(r), pendientes
++
++
++def cambiar_cupo(clase_id, cupo, ahora):
++    """Devuelve (clase, correos pendientes)."""
++    with conexion() as con:
++        con.execute('BEGIN IMMEDIATE')
++        c = con.execute('SELECT * FROM clases WHERE id = ?', (clase_id,)).fetchone()
++        if c is None:
++            raise NoExiste()
++        if cupo < _confirmadas(con, clase_id):
++            raise ReglaNegocio('El cupo no puede quedar por debajo de las reservas confirmadas')
++        con.execute('UPDATE clases SET cupo = ? WHERE id = ?', (cupo, clase_id))
++        c = con.execute('SELECT * FROM clases WHERE id = ?', (clase_id,)).fetchone()
++        pendientes = _asignar(con, c, ahora)
++        return dict(c), pendientes
+diff --git a/pulso/main.py b/pulso/main.py
+index 039212d..5364ee2 100644
+--- a/pulso/main.py
++++ b/pulso/main.py
+@@ -1,7 +1,7 @@
+ import os
+ 
+ from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException
+-from pydantic import AwareDatetime, BaseModel, Field
++from pydantic import AwareDatetime, BaseModel, Field, StrictInt
+ 
+ from pulso import correo, db, reloj
+ 
+@@ -92,8 +92,75 @@ def yo(socio=Depends(socio_actual)):
+     return {k: socio[k] for k in ('id', 'nombre', 'email', 'plan', 'creditos')}
+ 
+ 
++def enviar_pendientes(pendientes):
++    for para, asunto, cuerpo in pendientes:
++        correo.enviar(para, asunto, cuerpo)
++
++
++def ver_espera(clase_id, posicion):
++    return {'clase_id': clase_id, 'posicion': posicion}
++
++
++@router.post('/clases/{clase_id}/espera', status_code=201)
++def anotarse_en_espera(clase_id: int, socio=Depends(socio_actual)):
++    try:
++        posicion = db.anotar_espera(socio['id'], clase_id, reloj.ahora())
++    except db.NoExiste:
++        raise HTTPException(404, 'No existe la clase')
++    except db.ReglaNegocio as e:
++        raise HTTPException(409, str(e))
++    return ver_espera(clase_id, posicion)
++
++
++@router.get('/clases/{clase_id}/espera')
++def ver_mi_espera(clase_id: int, socio=Depends(socio_actual)):
++    if db.clase(clase_id) is None:
++        raise HTTPException(404, 'No existe la clase')
++    posicion = db.posicion_espera(socio['id'], clase_id)
++    if posicion is None:
++        raise HTTPException(404, 'No estás en la lista de espera')
++    return ver_espera(clase_id, posicion)
++
++
++@router.delete('/clases/{clase_id}/espera', status_code=204)
++def bajarse_de_espera(clase_id: int, socio=Depends(socio_actual)):
++    if db.clase(clase_id) is None:
++        raise HTTPException(404, 'No existe la clase')
++    if not db.bajar_espera(socio['id'], clase_id):
++        raise HTTPException(404, 'No estás en la lista de espera')
++
++
++@router.post('/admin/reservas/{reserva_id}/cancelar', dependencies=[Depends(admin)])
++def cancelar_reserva(reserva_id: int):
++    try:
++        reserva, pendientes = db.cancelar_reserva(reserva_id, reloj.ahora())
++    except db.NoExiste:
++        raise HTTPException(404, 'No existe la reserva')
++    except db.ReglaNegocio as e:
++        raise HTTPException(409, str(e))
++    enviar_pendientes(pendientes)
++    return ver_reserva(reserva)
++
++
++class CambioClase(BaseModel):
++    cupo: StrictInt = Field(gt=0)
++
++
++@router.patch('/admin/clases/{clase_id}', dependencies=[Depends(admin)])
++def cambiar_clase(clase_id: int, datos: CambioClase):
++    try:
++        clase, pendientes = db.cambiar_cupo(clase_id, datos.cupo, reloj.ahora())
++    except db.NoExiste:
++        raise HTTPException(404, 'No existe la clase')
++    except db.ReglaNegocio as e:
++        raise HTTPException(409, str(e))
++    enviar_pendientes(pendientes)
++    return ver_clase(clase)
++
++
+ def crear_app():
+     db.inicializar()
++    db.inicializar_espera()
+     app = FastAPI(title='Pulso')
+     app.include_router(router)
+     return app
+diff --git a/tests/test_espera.py b/tests/test_espera.py
+new file mode 100644
+index 0000000..43ece64
+--- /dev/null
++++ b/tests/test_espera.py
+@@ -0,0 +1,189 @@
++from datetime import timedelta
++
++from pulso import db, reloj
++from conftest import ADMIN, AHORA, auth
++
++INICIO = AHORA + timedelta(days=2, hours=7)  # 12/11 19:00 en Montevideo
++
++
++def clase_llena(cupo=1, inicio=INICIO):
++    c = db.crear_clase('Spinning', 'Leo', inicio, 45, cupo)
++    duenos = []
++    for i in range(cupo):
++        s = db.crear_socio(f'Dueño {i}', f'dueno{i}@example.com')
++        r = db.crear_reserva(s['id'], c['id'], AHORA)
++        duenos.append((s, r))
++    return c, duenos
++
++
++def asuntos():
++    return [c['asunto'] for c in db.correos()]
++
++
++def test_espera_requiere_token(cliente):
++    c, _ = clase_llena()
++    assert cliente.post(f"/clases/{c['id']}/espera").status_code == 401
++    assert cliente.get(f"/clases/{c['id']}/espera").status_code == 401
++    assert cliente.delete(f"/clases/{c['id']}/espera").status_code == 401
++
++
++def test_clase_inexistente(cliente, socio):
++    assert cliente.post('/clases/99/espera', headers=auth(socio)).status_code == 404
++    assert cliente.get('/clases/99/espera', headers=auth(socio)).status_code == 404
++    assert cliente.delete('/clases/99/espera', headers=auth(socio)).status_code == 404
++
++
++def test_anotarse_posicion_y_bajarse(cliente, socio):
++    c, _ = clase_llena()
++    otro = db.crear_socio('Beto', 'beto@example.com')
++    r = cliente.post(f"/clases/{c['id']}/espera", headers=auth(socio))
++    assert r.status_code == 201
++    assert r.json() == {'clase_id': c['id'], 'posicion': 1}
++    assert cliente.post(f"/clases/{c['id']}/espera", headers=auth(otro)).json()['posicion'] == 2
++    assert db.socio(socio['id'])['creditos'] == 8
++    assert cliente.get('/reservas', headers=auth(socio)).json() == []
++    assert cliente.delete(f"/clases/{c['id']}/espera", headers=auth(socio)).status_code == 204
++    assert cliente.get(f"/clases/{c['id']}/espera", headers=auth(otro)).json()['posicion'] == 1
++    assert cliente.get(f"/clases/{c['id']}/espera", headers=auth(socio)).status_code == 404
++    assert cliente.delete(f"/clases/{c['id']}/espera", headers=auth(socio)).status_code == 404
++    # al volver a anotarse queda último
++    assert cliente.post(f"/clases/{c['id']}/espera", headers=auth(socio)).json()['posicion'] == 2
++
++
++def test_anotarse_rechazos(cliente, socio):
++    c, duenos = clase_llena()
++    h = auth(socio)
++    assert cliente.post(f"/clases/{c['id']}/espera", headers=h).status_code == 201
++    assert cliente.post(f"/clases/{c['id']}/espera", headers=h).status_code == 409  # ya está
++    dueno = duenos[0][0]
++    assert cliente.post(f"/clases/{c['id']}/espera", headers=auth(dueno)).status_code == 409  # reserva
++    sin = db.crear_socio('Sin', 'sin@example.com', creditos=0)
++    assert cliente.post(f"/clases/{c['id']}/espera", headers=auth(sin)).status_code == 409
++    assert db.posicion_espera(sin['id'], c['id']) is None
++    libre = db.crear_clase('Yoga', 'Ana', INICIO, 60, 5)
++    assert cliente.post(f"/clases/{libre['id']}/espera", headers=h).status_code == 409
++    empezada = db.crear_clase('Funcional', 'Seba', AHORA, 60, 1)
++    s2 = db.crear_socio('Dueño', 'd@example.com')
++    db.crear_reserva(s2['id'], empezada['id'], AHORA)
++    assert cliente.post(f"/clases/{empezada['id']}/espera", headers=h).status_code == 409
++
++
++def test_admin_requiere_clave(cliente):
++    c, duenos = clase_llena()
++    assert cliente.post(f"/admin/reservas/{duenos[0][1]['id']}/cancelar").status_code == 401
++    assert cliente.post(f"/admin/reservas/{duenos[0][1]['id']}/cancelar", headers={'X-Admin-Key': 'x'}).status_code == 401
++    assert cliente.patch(f"/admin/clases/{c['id']}", json={'cupo': 5}).status_code == 401
++    assert db.reserva(duenos[0][1]['id'])['estado'] == 'confirmada'
++    assert db.clase(c['id'])['cupo'] == 1
++
++
++def test_cancelar_asigna_al_primero(cliente, socio):
++    c, duenos = clase_llena()
++    otro = db.crear_socio('Beto', 'beto@example.com')
++    cliente.post(f"/clases/{c['id']}/espera", headers=auth(socio))
++    cliente.post(f"/clases/{c['id']}/espera", headers=auth(otro))
++    dueno, reserva = duenos[0]
++    r = cliente.post(f"/admin/reservas/{reserva['id']}/cancelar", headers=ADMIN)
++    assert r.status_code == 200
++    assert r.json()['estado'] == 'cancelada'
++    assert db.socio(dueno['id'])['creditos'] == 9
++    assert db.socio(socio['id'])['creditos'] == 7
++    mias = cliente.get('/reservas', headers=auth(socio)).json()
++    assert [x['estado'] for x in mias] == ['confirmada']
++    assert cliente.get(f"/clases/{c['id']}/espera", headers=auth(socio)).status_code == 404
++    assert cliente.get(f"/clases/{c['id']}/espera", headers=auth(otro)).json()['posicion'] == 1
++    assert asuntos() == ['Se liberó un lugar: Spinning el 12/11 a las 19:00']
++    assert db.correos()[0]['para'] == 'ana@example.com'
++    assert cliente.get(f"/clases/{c['id']}").json()['lugares_libres'] == 0
++    # el dueño ve su reserva cancelada
++    assert cliente.get('/reservas', headers=auth(dueno)).json()[0]['estado'] == 'cancelada'
++
++
++def test_cancelar_errores(cliente):
++    c, duenos = clase_llena()
++    assert cliente.post('/admin/reservas/99/cancelar', headers=ADMIN).status_code == 404
++    rid = duenos[0][1]['id']
++    assert cliente.post(f'/admin/reservas/{rid}/cancelar', headers=ADMIN).status_code == 200
++    assert cliente.post(f'/admin/reservas/{rid}/cancelar', headers=ADMIN).status_code == 409
++    assert db.socio(duenos[0][0]['id'])['creditos'] == 9
++    assert db.clase(c['id']) and cliente.get(f"/clases/{c['id']}").json()['lugares_libres'] == 1
++
++
++def test_saltea_sin_creditos_y_con_reserva(cliente):
++    c, duenos = clase_llena(cupo=2)
++    sin = db.crear_socio('Sin', 'sin@example.com', creditos=1)
++    ya = db.crear_socio('Ya', 'ya@example.com')
++    ok = db.crear_socio('Ok', 'ok@example.com')
++    # "ya" se anota y después consigue reserva por otro camino (se carga directo en la base)
++    db.cancelar_reserva(duenos[1][1]['id'], AHORA)
++    db.crear_reserva(ya['id'], c['id'], AHORA)
++    # clase llena otra vez (dueño 0 + ya); los tres quedan en la lista
++    for s in (sin, ya, ok):
++        with db.conexion() as con:
++            con.execute('INSERT INTO espera (socio_id, clase_id, creada) VALUES (?, ?, ?)',
++                        (s['id'], c['id'], db.a_texto(AHORA)))
++    db.sumar_creditos(sin['id'], -1)
++    cliente.post(f"/admin/reservas/{duenos[0][1]['id']}/cancelar", headers=ADMIN)
++    assert asuntos() == ['No pudimos darte el lugar: Spinning el 12/11 a las 19:00',
++                         'Se liberó un lugar: Spinning el 12/11 a las 19:00']
++    assert db.correos()[0]['para'] == 'sin@example.com'
++    assert db.correos()[1]['para'] == 'ok@example.com'
++    assert db.confirmadas(c['id']) == 2  # la de "ya" más la de "ok"
++    assert db.socio(ya['id'])['creditos'] == 8
++    assert db.posicion_espera(ok['id'], c['id']) is None
++
++
++def test_clase_empezada_no_asigna_pero_devuelve_credito(cliente, socio):
++    c, duenos = clase_llena()
++    cliente.post(f"/clases/{c['id']}/espera", headers=auth(socio))
++    reloj.fijar(INICIO)
++    r = cliente.post(f"/admin/reservas/{duenos[0][1]['id']}/cancelar", headers=ADMIN)
++    assert r.status_code == 200
++    assert db.socio(duenos[0][0]['id'])['creditos'] == 9
++    assert db.posicion_espera(socio['id'], c['id']) == 1
++    assert cliente.get(f"/clases/{c['id']}").json()['lugares_libres'] == 1
++    assert db.correos() == []
++
++
++def test_cupo_validaciones(cliente):
++    c, _ = clase_llena(cupo=2)
++    url = f"/admin/clases/{c['id']}"
++    assert cliente.patch('/admin/clases/99', json={'cupo': 5}, headers=ADMIN).status_code == 404
++    for cuerpo in ({}, {'cupo': 0}, {'cupo': -1}, {'cupo': 'x'}, {'cupo': 2.5}, {'cupo': None}):
++        assert cliente.patch(url, json=cuerpo, headers=ADMIN).status_code == 422
++    assert cliente.patch(url, json={'cupo': 1}, headers=ADMIN).status_code == 409
++    assert db.clase(c['id'])['cupo'] == 2
++    r = cliente.patch(url, json={'cupo': 2}, headers=ADMIN)
++    assert r.status_code == 200
++    assert r.json()['lugares_libres'] == 0
++
++
++def test_ampliar_cupo_asigna_varios(cliente):
++    c, _ = clase_llena(cupo=1)
++    esperando = [db.crear_socio(f'S{i}', f's{i}@example.com') for i in range(3)]
++    for s in esperando:
++        cliente.post(f"/clases/{c['id']}/espera", headers=auth(s))
++    r = cliente.patch(f"/admin/clases/{c['id']}", json={'cupo': 3}, headers=ADMIN)
++    assert r.status_code == 200
++    assert r.json()['cupo'] == 3
++    assert r.json()['lugares_libres'] == 0
++    assert [db.posicion_espera(s['id'], c['id']) for s in esperando] == [None, None, 1]
++    assert db.confirmadas(c['id']) == 3
++    assert [x['para'] for x in db.correos()] == ['s0@example.com', 's1@example.com']
++
++
++def test_ampliar_cupo_sin_lista_deja_lugares(cliente):
++    c, _ = clase_llena(cupo=1)
++    r = cliente.patch(f"/admin/clases/{c['id']}", json={'cupo': 4}, headers=ADMIN)
++    assert r.json()['lugares_libres'] == 3
++
++
++def test_ampliar_cupo_clase_empezada_no_cambia_lista(cliente, socio):
++    c, _ = clase_llena(cupo=1)
++    cliente.post(f"/clases/{c['id']}/espera", headers=auth(socio))
++    reloj.fijar(INICIO + timedelta(minutes=1))
++    r = cliente.patch(f"/admin/clases/{c['id']}", json={'cupo': 3}, headers=ADMIN)
++    assert r.status_code == 200
++    assert r.json()['lugares_libres'] == 2
++    assert db.posicion_espera(socio['id'], c['id']) == 1
++    assert db.correos() == []

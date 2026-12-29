@@ -1,0 +1,161 @@
+diff --git a/pulso/db.py b/pulso/db.py
+index 59841ac..63aa307 100644
+--- a/pulso/db.py
++++ b/pulso/db.py
+@@ -45,7 +45,7 @@ def ruta():
+ 
+ @contextmanager
+ def conexion():
+-    con = sqlite3.connect(ruta())
++    con = sqlite3.connect(ruta(), timeout=60)
+     con.row_factory = sqlite3.Row
+     con.execute('PRAGMA foreign_keys = ON')
+     try:
+@@ -58,6 +58,11 @@ def conexion():
+ def inicializar():
+     with conexion() as con:
+         con.executescript(ESQUEMA)
++        try:
++            con.execute("CREATE UNIQUE INDEX IF NOT EXISTS reserva_unica_confirmada "
++                        "ON reservas (socio_id, clase_id) WHERE estado = 'confirmada'")
++        except sqlite3.IntegrityError:
++            pass  # base vieja con duplicados: la regla igual la aplica reservar_atomico
+ 
+ 
+ def a_texto(momento):
+@@ -136,3 +141,45 @@ def sumar_creditos(socio_id, cantidad):
+ 
+ def correos():
+     return _varias('SELECT * FROM correos ORDER BY id')
++
++
++class ReservaRechazada(Exception):
++    """La reserva no cumple una regla de negocio; el mensaje es el detail del 409."""
++
++
++def reservar_atomico(socio_id, clase_id, creada, armar_correo):
++    """Verifica reglas, crea la reserva, descuenta el crédito y guarda el correo en una sola
++    transacción que toma el lock de escritura desde el principio (BEGIN IMMEDIATE), así los
++    procesos concurrentes esperan su turno. `armar_correo(socio)` devuelve (asunto, cuerpo)."""
++    con = sqlite3.connect(ruta(), timeout=60, isolation_level=None)
++    con.row_factory = sqlite3.Row
++    try:
++        con.execute('PRAGMA foreign_keys = ON')
++        con.execute('BEGIN IMMEDIATE')
++        try:
++            s = con.execute('SELECT * FROM socios WHERE id = ?', (socio_id,)).fetchone()
++            c = con.execute('SELECT * FROM clases WHERE id = ?', (clase_id,)).fetchone()
++            if con.execute("SELECT 1 FROM reservas WHERE socio_id = ? AND clase_id = ? AND estado = 'confirmada'",
++                           (socio_id, clase_id)).fetchone():
++                raise ReservaRechazada('Ya tenés una reserva para esta clase')
++            n = con.execute("SELECT COUNT(*) FROM reservas WHERE clase_id = ? AND estado = 'confirmada'",
++                            (clase_id,)).fetchone()[0]
++            if n >= c['cupo']:
++                raise ReservaRechazada('La clase no tiene lugar')
++            if s['creditos'] < 1:
++                raise ReservaRechazada('No te quedan créditos')
++            cur = con.execute("INSERT INTO reservas (socio_id, clase_id, estado, creada) VALUES (?, ?, 'confirmada', ?)",
++                              (socio_id, clase_id, a_texto(creada)))
++            con.execute('UPDATE socios SET creditos = creditos - 1 WHERE id = ?', (socio_id,))
++            asunto, cuerpo = armar_correo(dict(s))
++            con.execute('INSERT INTO correos (para, asunto, cuerpo, creado) VALUES (?, ?, ?, ?)',
++                        (s['email'], asunto, cuerpo, a_texto(creada)))
++            fila = con.execute('SELECT * FROM reservas WHERE id = ?', (cur.lastrowid,)).fetchone()
++            con.execute('COMMIT')
++            return dict(fila)
++        except BaseException:
++            if con.in_transaction:
++                con.execute('ROLLBACK')
++            raise
++    finally:
++        con.close()
+diff --git a/pulso/main.py b/pulso/main.py
+index 039212d..34e05a9 100644
+--- a/pulso/main.py
++++ b/pulso/main.py
+@@ -69,16 +69,13 @@ def reservar(datos: NuevaReserva, socio=Depends(socio_actual)):
+     inicio = db.a_fecha(clase['inicio'])
+     if inicio <= reloj.ahora():
+         raise HTTPException(409, 'La clase ya empezó')
+-    if any(r['clase_id'] == clase['id'] and r['estado'] == 'confirmada' for r in db.reservas_de(socio['id'])):
+-        raise HTTPException(409, 'Ya tenés una reserva para esta clase')
+-    if db.confirmadas(clase['id']) >= clase['cupo']:
+-        raise HTTPException(409, 'La clase no tiene lugar')
+-    if socio['creditos'] < 1:
+-        raise HTTPException(409, 'No te quedan créditos')
+-    reserva = db.crear_reserva(socio['id'], clase['id'], reloj.ahora())
+-    db.sumar_creditos(socio['id'], -1)
+-    correo.enviar(socio['email'], f"Reserva confirmada: {clase['nombre']} el {correo.fecha_y_hora(inicio)}",
+-                  f"Hola {socio['nombre']}, te esperamos en {clase['nombre']} con {clase['instructor']}.")
++    try:
++        reserva = db.reservar_atomico(
++            socio['id'], clase['id'], reloj.ahora(),
++            lambda s: (f"Reserva confirmada: {clase['nombre']} el {correo.fecha_y_hora(inicio)}",
++                       f"Hola {s['nombre']}, te esperamos en {clase['nombre']} con {clase['instructor']}."))
++    except db.ReservaRechazada as e:
++        raise HTTPException(409, str(e))
+     return ver_reserva(reserva)
+ 
+ 
+diff --git a/tests/test_concurrencia.py b/tests/test_concurrencia.py
+new file mode 100644
+index 0000000..3d8bf56
+--- /dev/null
++++ b/tests/test_concurrencia.py
+@@ -0,0 +1,56 @@
++from concurrent.futures import ThreadPoolExecutor
++from datetime import datetime, timezone
++
++from pulso import db
++from tests.conftest import auth
++
++INICIO = datetime(2026, 11, 12, 10, 0, tzinfo=timezone.utc)
++
++
++def _clase(cupo=20):
++    return db.crear_clase('Yoga', 'Lu', INICIO, cupo=cupo)
++
++
++def _post(cliente, socio, clase):
++    return cliente.post('/reservas', json={'clase_id': clase['id']}, headers=auth(socio))
++
++
++def test_no_supera_el_cupo(cliente):
++    clase = _clase(cupo=3)
++    socios = [db.crear_socio(f'S{i}', f's{i}@e.com') for i in range(12)]
++    with ThreadPoolExecutor(12) as ex:
++        resp = list(ex.map(lambda s: _post(cliente, s, clase), socios))
++    assert sorted(r.status_code for r in resp) == [201] * 3 + [409] * 9
++    assert {r.json()['detail'] for r in resp if r.status_code == 409} == {'La clase no tiene lugar'}
++    assert db.confirmadas(clase['id']) == 3
++    assert len(db.correos()) == 3
++    assert sum(db.socio(s['id'])['creditos'] for s in socios) == 12 * 8 - 3
++
++
++def test_doble_click_una_sola_reserva(cliente, socio):
++    clase = _clase()
++    with ThreadPoolExecutor(8) as ex:
++        resp = list(ex.map(lambda _: _post(cliente, socio, clase), range(8)))
++    assert sorted(r.status_code for r in resp) == [201] + [409] * 7
++    assert {r.json()['detail'] for r in resp if r.status_code == 409} == {'Ya tenés una reserva para esta clase'}
++    assert db.confirmadas(clase['id']) == 1
++    assert db.socio(socio['id'])['creditos'] == 7
++    assert len(db.correos()) == 1
++
++
++def test_creditos_nunca_negativos(cliente):
++    s = db.crear_socio('Poco', 'p@e.com', creditos=2)
++    clases = [_clase() for _ in range(6)]
++    with ThreadPoolExecutor(6) as ex:
++        resp = list(ex.map(lambda c: _post(cliente, s, c), clases))
++    assert sorted(r.status_code for r in resp) == [201, 201] + [409] * 4
++    assert {r.json()['detail'] for r in resp if r.status_code == 409} == {'No te quedan créditos'}
++    assert db.socio(s['id'])['creditos'] == 0
++    assert len(db.correos()) == 2
++
++
++def test_rechazo_no_deja_rastro(cliente):
++    s = db.crear_socio('Cero', 'c@e.com', creditos=0)
++    r = _post(cliente, s, _clase())
++    assert r.status_code == 409
++    assert db.reservas_de(s['id']) == [] and db.correos() == []

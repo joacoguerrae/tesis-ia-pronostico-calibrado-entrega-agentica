@@ -74,4 +74,6 @@ Se puede cortar y relanzar con el mismo comando. `revisar.py` muestra el avance 
 
 ## Desvíos
 
-Ninguno todavía.
+**29/12/2026. El generador congelado no pudo comparar A con C.** Rechazó T13-C-01 con un error de JSON. El archivo está sano: el lector (`generador/claude_code.py`, línea 22) separa las líneas con `splitlines()`, que también corta en U+2028 y U+2029, y la telemetría de esa corrida tiene esos dos caracteres dentro de un texto. Es la única de las 450 que los tiene. Después de ver los resultados se corrigió esa línea, que ahora separa solo por saltos de línea, se agregó un test y se regeneraron los cinco informes. Es el único cambio al generador desde el tag. Los de B, D, E y H dan lo mismo que con el generador del tag. En C, excluir la corrida en lugar de corregir la línea da los mismos veredictos, y ninguna métrica cambia más de medio punto.
+
+**29/12/2026. El corredor se cayó después de la última corrida.** T12-B-05 ya tenía todos sus archivos guardados cuando Windows no dejó borrar su carpeta temporal. No afecta los datos y no se repitió nada.

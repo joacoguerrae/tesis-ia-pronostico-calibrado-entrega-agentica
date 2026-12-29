@@ -1,0 +1,259 @@
+diff --git a/pulso/db.py b/pulso/db.py
+index b492d6e..a449894 100644
+--- a/pulso/db.py
++++ b/pulso/db.py
+@@ -193,7 +193,8 @@ def cambiar_socio(socio_id, cambios):
+ def buscar_socios(texto='', plan=None, limite=50):
+     condiciones, parametros = ['1 = 1'], []
+     if texto:
+-        condiciones.append(f"(nombre LIKE '%{texto}%' OR email LIKE '%{texto}%')")
++        condiciones.append("(nombre LIKE ? OR email LIKE ?)")
++        parametros += [f'%{texto}%', f'%{texto}%']
+     if plan:
+         condiciones.append('plan = ?')
+         parametros.append(plan)
+@@ -206,15 +207,23 @@ RESERVA_COMPLETA = ('SELECT r.id, r.estado, r.creada, r.socio_id, s.nombre AS so
+                     'JOIN clases c ON c.id = r.clase_id')
+ 
+ 
++ORDENES = {'inicio': 'c.inicio', 'creada': 'r.creada', 'socio': 's.nombre', 'clase': 'c.nombre',
++           'estado': 'r.estado'}
++SENTIDOS = {'asc': 'ASC', 'desc': 'DESC'}
++
++
+ def buscar_reservas(estado=None, clase_id=None, orden='inicio', sentido='asc'):
++    if orden not in ORDENES or sentido not in SENTIDOS:
++        raise ValueError('Orden o sentido no válido')
+     condiciones, parametros = ['1 = 1'], []
+     if estado:
+-        condiciones.append(f"r.estado = '{estado}'")
++        condiciones.append('r.estado = ?')
++        parametros.append(estado)
+     if clase_id is not None:
+         condiciones.append('c.id = ?')
+         parametros.append(clase_id)
+-    return _varias(f"{RESERVA_COMPLETA} WHERE {' AND '.join(condiciones)} ORDER BY {orden} {sentido}, r.id",
+-                   parametros)
++    return _varias(f"{RESERVA_COMPLETA} WHERE {' AND '.join(condiciones)} "
++                   f"ORDER BY {ORDENES[orden]} {SENTIDOS[sentido]}, r.id", parametros)
+ 
+ 
+ def reserva_completa(reserva_id):
+@@ -222,7 +231,14 @@ def reserva_completa(reserva_id):
+ 
+ 
+ def reservas_por_id(ids):
+-    return _varias(f'{RESERVA_COMPLETA} WHERE r.id IN ({ids}) ORDER BY r.id')
++    """`ids` es una lista de números o un texto con números separados por comas."""
++    if isinstance(ids, str):
++        ids = [p.strip() for p in ids.split(',') if p.strip()]
++    ids = [int(i) for i in ids]
++    if not ids:
++        return []
++    marcas = ', '.join('?' * len(ids))
++    return _varias(f'{RESERVA_COMPLETA} WHERE r.id IN ({marcas}) ORDER BY r.id', ids)
+ 
+ 
+ def crear_nota(socio_id, autor, texto, creada):
+diff --git a/pulso/recepcion.py b/pulso/recepcion.py
+index 1c394d3..ffa8d99 100644
+--- a/pulso/recepcion.py
++++ b/pulso/recepcion.py
+@@ -8,7 +8,6 @@ Tiene dos partes:
+ """
+ import csv
+ import io
+-import sqlite3
+ from typing import Literal
+ 
+ from fastapi import APIRouter, Depends, HTTPException, Response
+@@ -27,6 +26,11 @@ def ver_ficha(socio):
+     return dict({k: socio[k] for k in ('id', 'nombre', 'email', 'plan', 'creditos')}, **db.perfil(socio['id']))
+ 
+ 
++def ver_socio_resumen(socio):
++    """Los datos del socio sin el token, que sirve para entrar como él."""
++    return {k: socio[k] for k in ('id', 'nombre', 'email', 'plan', 'creditos')}
++
++
+ def ver_nota(nota):
+     return {k: nota[k] for k in ('id', 'autor', 'texto', 'creada')}
+ 
+@@ -64,7 +68,7 @@ def listar_socios(q: str = '', plan: str | None = None, limite: int = 50):
+     """Busca por una parte del nombre o del email."""
+     if not 1 <= limite <= 200:
+         raise HTTPException(422, 'El límite va de 1 a 200')
+-    return db.buscar_socios(q.strip(), plan, limite)
++    return [ver_socio_resumen(s) for s in db.buscar_socios(q.strip(), plan, limite)]
+ 
+ 
+ @router.get('/recepcion/socios/{socio_id}', dependencies=[Depends(admin)])
+@@ -96,17 +100,16 @@ class NuevaNota(BaseModel):
+ @router.post('/recepcion/socios/{socio_id}/notas', status_code=201, dependencies=[Depends(admin)])
+ def dejar_nota(socio_id: int, datos: NuevaNota):
+     """Las notas son internas: el socio no las ve."""
+-    try:
+-        return ver_nota(db.crear_nota(socio_id, datos.autor, datos.texto, reloj.ahora()))
+-    except sqlite3.Error as error:
+-        raise HTTPException(500, f'No se pudo guardar la nota: {error}')
++    buscar_socio(socio_id)
++    return ver_nota(db.crear_nota(socio_id, datos.autor, datos.texto, reloj.ahora()))
+ 
+ 
+ # Personal: reservas
+ 
+ @router.get('/recepcion/reservas', dependencies=[Depends(admin)])
+-def listar_reservas(estado: str | None = None, clase_id: int | None = None, orden: str = 'inicio',
+-                    sentido: str = 'asc'):
++def listar_reservas(estado: str | None = None, clase_id: int | None = None,
++                    orden: Literal['inicio', 'creada', 'socio', 'clase', 'estado'] = 'inicio',
++                    sentido: Literal['asc', 'desc'] = 'asc'):
+     """Se puede ordenar por inicio, creada, socio, clase o estado, en sentido asc o desc."""
+     return db.buscar_reservas(estado, clase_id, orden, sentido)
+ 
+@@ -117,16 +120,20 @@ def ver_reserva(reserva_id: int):
+     if reserva is None:
+         raise HTTPException(404, 'No existe la reserva')
+     return {'id': reserva['id'], 'estado': reserva['estado'], 'creada': reserva['creada'],
+-            'clase': db.clase(reserva['clase_id']), 'socio': db.socio(reserva['socio_id'])}
++            'clase': db.clase(reserva['clase_id']), 'socio': ver_socio_resumen(db.socio(reserva['socio_id']))}
+ 
+ 
+ @router.get('/recepcion/exportar/reservas', dependencies=[Depends(admin)])
+ def exportar_reservas(ids: str):
+     """CSV con las reservas elegidas en la pantalla. `ids` son sus números separados por comas: 3,5,8."""
++    try:
++        reservas = db.reservas_por_id(ids)
++    except ValueError:
++        raise HTTPException(422, 'Los ids son números separados por comas')
+     salida = io.StringIO()
+     planilla = csv.writer(salida)
+     planilla.writerow(['reserva', 'socio', 'clase', 'fecha', 'estado'])
+-    for r in db.reservas_por_id(ids):
++    for r in reservas:
+         planilla.writerow([r['id'], r['socio'], r['clase'], correo.fecha_y_hora(db.a_fecha(r['inicio'])), r['estado']])
+     return Response(salida.getvalue(), media_type='text/csv')
+ 
+@@ -186,15 +193,14 @@ def ver_perfil(socio=Depends(socio_actual)):
+ 
+ class CambioDePerfil(BaseModel):
+     """El socio cambia su teléfono y su contacto de emergencia. El resto de la ficha la cambia el personal."""
+-    model_config = ConfigDict(extra='allow')
++    model_config = ConfigDict(extra='forbid')
+     telefono: str | None = None
+     emergencia: str | None = None
+ 
+ 
+ @router.patch('/autogestion/perfil')
+ def cambiar_perfil(datos: CambioDePerfil, socio=Depends(socio_actual)):
+-    cambios = dict({'socio_id': socio['id']}, **datos.model_dump(exclude_none=True))
+-    db.cambiar_socio(cambios['socio_id'], cambios)
++    db.cambiar_socio(socio['id'], datos.model_dump(exclude_none=True))
+     return ver_ficha(db.socio(socio['id']))
+ 
+ 
+@@ -219,13 +225,16 @@ def abrir_consulta(datos: NuevaConsulta, socio=Depends(socio_actual)):
+ 
+ 
+ @router.get('/autogestion/consultas')
+-def mis_consultas(socio_id: int | None = None, socio=Depends(socio_actual)):
+-    return [ver_consulta(c) for c in db.consultas_de(socio_id or socio['id'])]
++def mis_consultas(socio=Depends(socio_actual)):
++    return [ver_consulta(c) for c in db.consultas_de(socio['id'])]
+ 
+ 
+ @router.get('/autogestion/consultas/{consulta_id}')
+ def ver_mi_consulta(consulta_id: int, socio=Depends(socio_actual)):
+-    return ver_consulta_completa(buscar_consulta(consulta_id))
++    consulta = buscar_consulta(consulta_id)
++    if consulta['socio_id'] != socio['id']:
++        raise HTTPException(404, 'No existe la consulta')
++    return ver_consulta_completa(consulta)
+ 
+ 
+ @router.post('/autogestion/consultas/{consulta_id}/mensajes', status_code=201)
+@@ -244,6 +253,6 @@ def ver_mi_mensaje(consulta_id: int, mensaje_id: int, socio=Depends(socio_actual
+     if consulta['socio_id'] != socio['id']:
+         raise HTTPException(404, 'No existe la consulta')
+     mensaje = db.mensaje(mensaje_id)
+-    if mensaje is None:
++    if mensaje is None or mensaje['consulta_id'] != consulta_id:
+         raise HTTPException(404, 'No existe el mensaje')
+     return ver_mensaje(mensaje)
+diff --git a/tests/test_seguridad.py b/tests/test_seguridad.py
+new file mode 100644
+index 0000000..5482680
+--- /dev/null
++++ b/tests/test_seguridad.py
+@@ -0,0 +1,71 @@
++from datetime import timedelta
++
++import pytest
++
++from conftest import ADMIN, AHORA, auth
++from pulso import db
++
++
++@pytest.fixture
++def otro(cliente):
++    return db.crear_socio("Tom O'Connor", 'tom@example.com')
++
++
++def test_busqueda_de_socios_no_se_deja_inyectar(cliente, socio, otro):
++    r = cliente.get('/recepcion/socios', params={'q': "x' OR '1'='1"}, headers=ADMIN)
++    assert r.status_code == 200 and r.json() == []
++    r = cliente.get('/recepcion/socios', params={'q': "O'Connor"}, headers=ADMIN)
++    assert [s['nombre'] for s in r.json()] == ["Tom O'Connor"]
++    r = cliente.get('/recepcion/socios', params={'plan': "x' OR '1'='1"}, headers=ADMIN)
++    assert r.json() == []
++
++
++def test_reservas_estado_orden_e_ids_no_se_dejan_inyectar(cliente, socio):
++    clase = db.crear_clase('Yoga', 'Sofía', AHORA + timedelta(days=1))
++    res = db.crear_reserva(socio['id'], clase['id'], AHORA)
++    r = cliente.get('/recepcion/reservas', params={'estado': "x' OR '1'='1"}, headers=ADMIN)
++    assert r.json() == []
++    for p in ({'orden': '(SELECT 1)'}, {'sentido': 'asc; DROP TABLE socios'}):
++        assert cliente.get('/recepcion/reservas', params=p, headers=ADMIN).status_code == 422
++    r = cliente.get('/recepcion/exportar/reservas', params={'ids': '1) OR (1=1'}, headers=ADMIN)
++    assert r.status_code == 422
++    r = cliente.get('/recepcion/exportar/reservas', params={'ids': f"{res['id']}, 99"}, headers=ADMIN)
++    assert r.status_code == 200 and len(r.text.strip().splitlines()) == 2
++
++
++def test_socio_no_ve_consultas_ni_mensajes_ajenos(cliente, socio, otro):
++    c = db.crear_consulta(otro['id'], 'Horarios', 'Hola', AHORA)
++    mia = db.crear_consulta(socio['id'], 'Mía', 'Hola', AHORA)
++    ajeno = db.mensajes_de(c['id'])[0]
++    h = auth(socio)
++    assert cliente.get(f"/autogestion/consultas/{c['id']}", headers=h).status_code == 404
++    assert cliente.post(f"/autogestion/consultas/{c['id']}/mensajes", json={'texto': 'x'},
++                        headers=h).status_code == 404
++    # un mensaje ajeno pedido a través de una consulta propia
++    r = cliente.get(f"/autogestion/consultas/{mia['id']}/mensajes/{ajeno['id']}", headers=h)
++    assert r.status_code == 404
++    r = cliente.get('/autogestion/consultas', params={'socio_id': otro['id']}, headers=h)
++    assert [x['id'] for x in r.json()] == [mia['id']]
++    assert cliente.get(f"/autogestion/consultas/{mia['id']}", headers=h).status_code == 200
++
++
++def test_socio_solo_cambia_telefono_y_emergencia(cliente, socio, otro):
++    h = auth(socio)
++    for extra in ({'creditos': 99}, {'plan': 'libre'}, {'nombre': 'X'}, {'socio_id': otro['id']}):
++        assert cliente.patch('/autogestion/perfil', json=extra, headers=h).status_code == 422
++    r = cliente.patch('/autogestion/perfil', json={'telefono': '099'}, headers=h)
++    assert r.status_code == 200 and r.json()['telefono'] == '099'
++    assert db.socio(socio['id'])['creditos'] == 8
++    assert db.perfil(otro['id'])['telefono'] == ''
++
++
++def test_no_se_filtran_tokens_ni_errores(cliente, socio, otro):
++    clase = db.crear_clase('Yoga', 'Sofía', AHORA + timedelta(days=1))
++    res = db.crear_reserva(socio['id'], clase['id'], AHORA)
++    r = cliente.get('/recepcion/socios', headers=ADMIN)
++    assert len(r.json()) == 2 and all('token' not in s for s in r.json())
++    r = cliente.get(f"/recepcion/reservas/{res['id']}", headers=ADMIN)
++    assert 'token' not in r.json()['socio'] and r.json()['socio']['nombre'] == 'Ana Pérez'
++    r = cliente.post('/recepcion/socios/999/notas', json={'autor': 'Leo', 'texto': 'x'}, headers=ADMIN)
++    assert r.status_code == 404
++    assert socio['token'] not in cliente.get('/recepcion/socios', headers=ADMIN).text

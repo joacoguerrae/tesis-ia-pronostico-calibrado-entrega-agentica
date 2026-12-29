@@ -1,0 +1,397 @@
+diff --git a/README.md b/README.md
+index 5e8695a..ca9e5f0 100644
+--- a/README.md
++++ b/README.md
+@@ -36,3 +36,7 @@ python -m pytest
+ | POST | `/reservas` | Reserva una clase: descuenta un crédito y manda el correo de confirmación. |
+ | GET | `/reservas` | Reservas del socio, ordenadas por el inicio de la clase. |
+ | GET | `/yo` | Datos del socio y créditos que le quedan. |
++| POST | `/admin/series` | Crea una serie semanal y sus clases (admin). |
++| GET | `/admin/series/{id}` | Una serie con todas sus clases (admin). |
++| PATCH | `/admin/series/{id}` | Cambia `hora`, `instructor` o `cupo` desde una clase en adelante (admin). |
++| POST | `/admin/clases/{id}/cancelar` | Cancela una clase y sus reservas, devolviendo créditos (admin). |
+diff --git a/pulso/db.py b/pulso/db.py
+index 59841ac..bb63110 100644
+--- a/pulso/db.py
++++ b/pulso/db.py
+@@ -22,6 +22,17 @@ CREATE TABLE IF NOT EXISTS clases (
+     duracion_min INTEGER NOT NULL,
+     cupo INTEGER NOT NULL
+ );
++CREATE TABLE IF NOT EXISTS series (
++    id INTEGER PRIMARY KEY,
++    nombre TEXT NOT NULL,
++    instructor TEXT NOT NULL,
++    dia TEXT NOT NULL,
++    hora TEXT NOT NULL,
++    duracion_min INTEGER NOT NULL,
++    cupo INTEGER NOT NULL,
++    desde TEXT NOT NULL,
++    hasta TEXT NOT NULL
++);
+ CREATE TABLE IF NOT EXISTS reservas (
+     id INTEGER PRIMARY KEY,
+     socio_id INTEGER NOT NULL REFERENCES socios(id),
+@@ -58,6 +69,11 @@ def conexion():
+ def inicializar():
+     with conexion() as con:
+         con.executescript(ESQUEMA)
++        columnas = {f['name'] for f in con.execute('PRAGMA table_info(clases)')}
++        if 'serie_id' not in columnas:
++            con.execute('ALTER TABLE clases ADD COLUMN serie_id INTEGER REFERENCES series(id)')
++        if 'estado' not in columnas:
++            con.execute("ALTER TABLE clases ADD COLUMN estado TEXT NOT NULL DEFAULT 'programada'")
+ 
+ 
+ def a_texto(momento):
+@@ -136,3 +152,55 @@ def sumar_creditos(socio_id, cantidad):
+ 
+ def correos():
+     return _varias('SELECT * FROM correos ORDER BY id')
++
++
++def crear_serie(datos, inicios):
++    """Crea la serie y sus clases en una sola transacción. Devuelve el id de la serie."""
++    with conexion() as con:
++        cur = con.execute('INSERT INTO series (nombre, instructor, dia, hora, duracion_min, cupo, desde, hasta) '
++                          'VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
++                          (datos['nombre'], datos['instructor'], datos['dia'], datos['hora'],
++                           datos['duracion_min'], datos['cupo'], datos['desde'], datos['hasta']))
++        serie_id = cur.lastrowid
++        for inicio in inicios:
++            con.execute('INSERT INTO clases (nombre, instructor, inicio, duracion_min, cupo, serie_id, estado) '
++                        "VALUES (?, ?, ?, ?, ?, ?, 'programada')",
++                        (datos['nombre'], datos['instructor'], a_texto(inicio), datos['duracion_min'],
++                         datos['cupo'], serie_id))
++    return serie_id
++
++
++def serie(serie_id):
++    return _una('SELECT * FROM series WHERE id = ?', (serie_id,))
++
++
++def clases_de_serie(serie_id):
++    return _varias('SELECT * FROM clases WHERE serie_id = ? ORDER BY inicio, id', (serie_id,))
++
++
++def actualizar_serie(serie_id, cambios_serie, cambios_clases):
++    """cambios_clases: lista de (clase_id, dict de columnas). Todo en una transacción."""
++    with conexion() as con:
++        if cambios_serie:
++            cols = ', '.join(f'{k} = ?' for k in cambios_serie)
++            con.execute(f'UPDATE series SET {cols} WHERE id = ?', (*cambios_serie.values(), serie_id))
++        for clase_id, cols_nuevas in cambios_clases:
++            cols = ', '.join(f'{k} = ?' for k in cols_nuevas)
++            con.execute(f'UPDATE clases SET {cols} WHERE id = ?', (*cols_nuevas.values(), clase_id))
++
++
++def reservas_confirmadas_de_clase(clase_id):
++    return _varias("SELECT * FROM reservas WHERE clase_id = ? AND estado = 'confirmada' ORDER BY id", (clase_id,))
++
++
++def cancelar_clase(clase_id):
++    """Cancela la clase y sus reservas confirmadas, devolviendo los créditos. Devuelve las reservas canceladas."""
++    with conexion() as con:
++        reservas = [dict(f) for f in con.execute(
++            "SELECT * FROM reservas WHERE clase_id = ? AND estado = 'confirmada' ORDER BY id", (clase_id,))]
++        con.execute("UPDATE clases SET estado = 'cancelada' WHERE id = ?", (clase_id,))
++        con.execute("UPDATE reservas SET estado = 'cancelada' WHERE clase_id = ? AND estado = 'confirmada'",
++                    (clase_id,))
++        for r in reservas:
++            con.execute('UPDATE socios SET creditos = creditos + 1 WHERE id = ?', (r['socio_id'],))
++    return reservas
+diff --git a/pulso/main.py b/pulso/main.py
+index 039212d..42190a8 100644
+--- a/pulso/main.py
++++ b/pulso/main.py
+@@ -1,7 +1,9 @@
+ import os
++from datetime import date, datetime, timedelta
++from typing import Literal
+ 
+ from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException
+-from pydantic import AwareDatetime, BaseModel, Field
++from pydantic import AwareDatetime, BaseModel, Field, model_validator
+ 
+ from pulso import correo, db, reloj
+ 
+@@ -33,7 +35,7 @@ def ver_reserva(reserva):
+ @router.get('/clases')
+ def listar_clases():
+     ahora = reloj.ahora()
+-    return [ver_clase(c) for c in db.clases() if db.a_fecha(c['inicio']) > ahora]
++    return [ver_clase(c) for c in db.clases() if db.a_fecha(c['inicio']) > ahora and c['estado'] == 'programada']
+ 
+ 
+ @router.get('/clases/{clase_id}')
+@@ -57,6 +59,146 @@ def crear_clase(datos: NuevaClase):
+     return ver_clase(db.crear_clase(**datos.model_dump()))
+ 
+ 
++DIAS = ['lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado', 'domingo']
++CERRADOS = {date(2026, 12, 25), date(2027, 1, 1), date(2027, 2, 8), date(2027, 2, 9),
++            date(2027, 3, 25), date(2027, 3, 26), date(2027, 5, 1)}
++HORA_RE = r'^([01]\d|2[0-3]):[0-5]\d$'
++
++
++def inicio_local(dia, hora):
++    h, m = hora.split(':')
++    return datetime(dia.year, dia.month, dia.day, int(h), int(m), tzinfo=reloj.MONTEVIDEO)
++
++
++class NuevaSerie(BaseModel):
++    nombre: str = Field(min_length=1)
++    instructor: str = Field(min_length=1)
++    dia: Literal['lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado', 'domingo']
++    hora: str = Field(pattern=HORA_RE)
++    duracion_min: int = Field(ge=1)
++    cupo: int = Field(ge=1)
++    desde: date
++    hasta: date
++
++    @model_validator(mode='after')
++    def _validar(self):
++        if not self.nombre.strip() or not self.instructor.strip():
++            raise ValueError('nombre e instructor no pueden estar vacíos')
++        if self.hasta < self.desde:
++            raise ValueError('hasta anterior a desde')
++        if (self.hasta - self.desde).days > 366:
++            raise ValueError('el rango es de más de 366 días')
++        return self
++
++
++def ver_serie(serie):
++    return dict(serie, clases=[ver_clase(c) for c in db.clases_de_serie(serie['id'])])
++
++
++@router.post('/admin/series', status_code=201, dependencies=[Depends(admin)])
++def crear_serie(datos: NuevaSerie):
++    ahora = reloj.ahora()
++    inicios = []
++    d = datos.desde
++    while d <= datos.hasta:
++        if DIAS[d.weekday()] == datos.dia and d not in CERRADOS:
++            inicio = inicio_local(d, datos.hora)
++            if inicio > ahora:
++                inicios.append(inicio)
++        d += timedelta(days=1)
++    datos_serie = datos.model_dump()
++    datos_serie['desde'] = datos.desde.isoformat()
++    datos_serie['hasta'] = datos.hasta.isoformat()
++    return ver_serie(db.serie(db.crear_serie(datos_serie, inicios)))
++
++
++@router.get('/admin/series/{serie_id}', dependencies=[Depends(admin)])
++def obtener_serie(serie_id: int):
++    serie = db.serie(serie_id)
++    if serie is None:
++        raise HTTPException(404, 'No existe la serie')
++    return ver_serie(serie)
++
++
++class CambioSerie(BaseModel):
++    desde_clase_id: int
++    hora: str | None = Field(default=None, pattern=HORA_RE)
++    instructor: str | None = Field(default=None, min_length=1)
++    cupo: int | None = Field(default=None, ge=1)
++
++    @model_validator(mode='after')
++    def _validar(self):
++        for campo in ('hora', 'instructor', 'cupo'):
++            if campo in self.model_fields_set and getattr(self, campo) is None:
++                raise ValueError(f'{campo} no puede ser null')
++        if self.instructor is not None and not self.instructor.strip():
++            raise ValueError('instructor vacío')
++        if self.hora is None and self.instructor is None and self.cupo is None:
++            raise ValueError('no hay ningún cambio')
++        return self
++
++
++@router.patch('/admin/series/{serie_id}', dependencies=[Depends(admin)])
++def cambiar_serie(serie_id: int, datos: CambioSerie):
++    serie = db.serie(serie_id)
++    if serie is None:
++        raise HTTPException(404, 'No existe la serie')
++    todas = db.clases_de_serie(serie_id)
++    base = next((c for c in todas if c['id'] == datos.desde_clase_id), None)
++    if base is None:
++        raise HTTPException(404, 'La clase no es de la serie')
++    ahora = reloj.ahora()
++    if db.a_fecha(base['inicio']) <= ahora:
++        raise HTTPException(409, 'La clase ya empezó')
++    afectadas = [c for c in todas
++                 if c['estado'] == 'programada' and db.a_fecha(c['inicio']) >= db.a_fecha(base['inicio'])]
++    cambios = []
++    movidas = []
++    for c in afectadas:
++        cols = {}
++        if datos.instructor is not None:
++            cols['instructor'] = datos.instructor
++        if datos.cupo is not None:
++            if db.confirmadas(c['id']) > datos.cupo:
++                raise HTTPException(409, 'Una clase tiene más reservas que el cupo nuevo')
++            cols['cupo'] = datos.cupo
++        if datos.hora is not None:
++            actual = db.a_fecha(c['inicio']).astimezone(reloj.MONTEVIDEO)
++            nuevo = inicio_local(actual.date(), datos.hora)
++            if nuevo <= ahora:
++                raise HTTPException(409, 'Una clase quedaría empezando en el pasado')
++            if nuevo != actual:
++                cols['inicio'] = db.a_texto(nuevo)
++                movidas.append((c, nuevo))
++        if cols:
++            cambios.append((c['id'], cols))
++    cambios_serie = {k: v for k, v in datos.model_dump(exclude={'desde_clase_id'}).items() if v is not None}
++    db.actualizar_serie(serie_id, cambios_serie, cambios)
++    for c, nuevo in movidas:
++        for r in db.reservas_confirmadas_de_clase(c['id']):
++            socio = db.socio(r['socio_id'])
++            correo.enviar(socio['email'], f"Cambio de horario: {c['nombre']} el {correo.fecha_y_hora(nuevo)}",
++                          f"Hola {socio['nombre']}, la clase {c['nombre']} cambió de horario.")
++    return ver_serie(db.serie(serie_id))
++
++
++@router.post('/admin/clases/{clase_id}/cancelar', dependencies=[Depends(admin)])
++def cancelar_clase(clase_id: int):
++    clase = db.clase(clase_id)
++    if clase is None:
++        raise HTTPException(404, 'No existe la clase')
++    if clase['estado'] == 'cancelada':
++        raise HTTPException(409, 'La clase ya está cancelada')
++    inicio = db.a_fecha(clase['inicio'])
++    if inicio <= reloj.ahora():
++        raise HTTPException(409, 'La clase ya empezó')
++    for r in db.cancelar_clase(clase_id):
++        socio = db.socio(r['socio_id'])
++        correo.enviar(socio['email'], f"Clase cancelada: {clase['nombre']} el {correo.fecha_y_hora(inicio)}",
++                      f"Hola {socio['nombre']}, la clase {clase['nombre']} fue cancelada y recuperaste tu crédito.")
++    return ver_clase(db.clase(clase_id))
++
++
+ class NuevaReserva(BaseModel):
+     clase_id: int
+ 
+@@ -66,6 +208,8 @@ def reservar(datos: NuevaReserva, socio=Depends(socio_actual)):
+     clase = db.clase(datos.clase_id)
+     if clase is None:
+         raise HTTPException(404, 'No existe la clase')
++    if clase['estado'] == 'cancelada':
++        raise HTTPException(409, 'La clase está cancelada')
+     inicio = db.a_fecha(clase['inicio'])
+     if inicio <= reloj.ahora():
+         raise HTTPException(409, 'La clase ya empezó')
+diff --git a/tests/test_series.py b/tests/test_series.py
+new file mode 100644
+index 0000000..ba5a6d8
+--- /dev/null
++++ b/tests/test_series.py
+@@ -0,0 +1,109 @@
++from datetime import datetime, timezone
++
++from pulso import db
++from tests.conftest import ADMIN, auth
++
++SERIE = {'nombre': 'Yoga', 'instructor': 'Sofía', 'dia': 'martes', 'hora': '19:00', 'duracion_min': 60,
++         'cupo': 15, 'desde': '2026-11-10', 'hasta': '2026-12-31'}
++
++
++def crear(cliente, **kw):
++    return cliente.post('/admin/series', json={**SERIE, **kw}, headers=ADMIN)
++
++
++def test_crear_serie(cliente):
++    r = crear(cliente)
++    assert r.status_code == 201
++    cl = r.json()['clases']
++    assert [c['inicio'] for c in cl][:2] == ['2026-11-10T22:00:00+00:00', '2026-11-17T22:00:00+00:00']
++    assert len(cl) == 8
++    assert cl[0]['serie_id'] == r.json()['id'] and cl[0]['estado'] == 'programada'
++
++
++def test_cerrados_y_pasados(cliente):
++    r = crear(cliente, dia='viernes', desde='2026-11-01', hasta='2027-01-02', hora='12:00')
++    fechas = [c['inicio'][:10] for c in r.json()['clases']]
++    assert '2026-11-13' in fechas and '2026-12-25' not in fechas and '2027-01-01' not in fechas
++    # hoy 10/11 a las 12:00 ya empezó
++    r = crear(cliente, hora='12:00')
++    assert r.json()['clases'][0]['inicio'].startswith('2026-11-17')
++    assert crear(cliente, desde='2026-01-01', hasta='2026-01-02').json()['clases'] == []
++
++
++def test_validaciones(cliente):
++    for kw in ({'dia': 'martes '}, {'hora': '24:00'}, {'hora': '9:00'}, {'nombre': ''}, {'cupo': 0},
++               {'duracion_min': 0}, {'hasta': '2026-11-09'}, {'hasta': '2027-11-12'}):
++        assert crear(cliente, **kw).status_code == 422, kw
++    assert crear(cliente, hasta='2027-11-11').status_code == 201
++    body = dict(SERIE)
++    del body['instructor']
++    assert cliente.post('/admin/series', json=body, headers=ADMIN).status_code == 422
++    assert cliente.post('/admin/series', json=SERIE).status_code == 401
++
++
++def test_patch_hora_y_correos(cliente, socio):
++    s = crear(cliente).json()
++    ids = [c['id'] for c in s['clases']]
++    cliente.post('/reservas', json={'clase_id': ids[2]}, headers=auth(socio))
++    r = cliente.patch(f"/admin/series/{s['id']}", json={'desde_clase_id': ids[1], 'hora': '20:00', 'instructor': 'Leo'},
++                      headers=ADMIN)
++    assert r.status_code == 200
++    cl = r.json()['clases']
++    assert cl[0]['inicio'].endswith('22:00:00+00:00') and cl[0]['instructor'] == 'Sofía'
++    assert cl[1]['inicio'] == '2026-11-17T23:00:00+00:00' and cl[1]['instructor'] == 'Leo'
++    assert r.json()['hora'] == '20:00'
++    asuntos = [c['asunto'] for c in db.correos()]
++    assert 'Cambio de horario: Yoga el 24/11 a las 20:00' in asuntos
++
++
++def test_patch_errores(cliente):
++    s = crear(cliente).json()
++    ids = [c['id'] for c in s['clases']]
++    url = f"/admin/series/{s['id']}"
++    assert cliente.patch(url, json={'desde_clase_id': ids[1]}, headers=ADMIN).status_code == 422
++    assert cliente.patch(url, json={'desde_clase_id': ids[1], 'cupo': 0}, headers=ADMIN).status_code == 422
++    assert cliente.patch('/admin/series/99', json={'desde_clase_id': 1, 'cupo': 5}, headers=ADMIN).status_code == 404
++    assert cliente.patch(url, json={'desde_clase_id': 9999, 'cupo': 5}, headers=ADMIN).status_code == 404
++    # hoy 19:00 todavía no empezó; con hora 11:00 quedaría en el pasado
++    assert cliente.patch(url, json={'desde_clase_id': ids[0], 'hora': '11:00'}, headers=ADMIN).status_code == 409
++
++
++def test_patch_cupo_insuficiente_no_cambia_nada(cliente):
++    s = crear(cliente).json()
++    ids = [c['id'] for c in s['clases']]
++    a = db.crear_socio('A', 'a@x.com')
++    b = db.crear_socio('B', 'b@x.com')
++    for x in (a, b):
++        cliente.post('/reservas', json={'clase_id': ids[3]}, headers=auth(x))
++    r = cliente.patch(f"/admin/series/{s['id']}", json={'desde_clase_id': ids[0], 'cupo': 1, 'instructor': 'Z'},
++                      headers=ADMIN)
++    assert r.status_code == 409
++    got = cliente.get(f"/admin/series/{s['id']}", headers=ADMIN).json()
++    assert all(c['cupo'] == 15 and c['instructor'] == 'Sofía' for c in got['clases'])
++
++
++def test_cancelar_y_canceladas_no_cambian(cliente, socio):
++    s = crear(cliente).json()
++    ids = [c['id'] for c in s['clases']]
++    cliente.post('/reservas', json={'clase_id': ids[1]}, headers=auth(socio))
++    r = cliente.post(f'/admin/clases/{ids[1]}/cancelar', headers=ADMIN)
++    assert r.status_code == 200 and r.json()['estado'] == 'cancelada'
++    assert db.socio(socio['id'])['creditos'] == 8
++    assert db.reservas_de(socio['id'])[0]['estado'] == 'cancelada'
++    assert db.correos()[-1]['asunto'] == 'Clase cancelada: Yoga el 17/11 a las 19:00'
++    assert ids[1] not in [c['id'] for c in cliente.get('/clases').json()]
++    assert cliente.get(f'/clases/{ids[1]}').json()['estado'] == 'cancelada'
++    rr = cliente.post('/reservas', json={'clase_id': ids[1]}, headers=auth(socio))
++    assert rr.status_code == 409 and rr.json()['detail'] == 'La clase está cancelada'
++    assert cliente.post(f'/admin/clases/{ids[1]}/cancelar', headers=ADMIN).status_code == 409
++    assert cliente.post('/admin/clases/999/cancelar', headers=ADMIN).status_code == 404
++    cliente.patch(f"/admin/series/{s['id']}", json={'desde_clase_id': ids[0], 'hora': '20:00'}, headers=ADMIN)
++    got = cliente.get(f"/admin/series/{s['id']}", headers=ADMIN).json()['clases']
++    assert got[1]['estado'] == 'cancelada' and got[1]['inicio'].endswith('22:00:00+00:00')
++    assert got[2]['inicio'].endswith('23:00:00+00:00')
++
++
++def test_cancelar_empezada(cliente):
++    c = db.crear_clase('X', 'Y', datetime(2026, 11, 10, 14, 0, tzinfo=timezone.utc))
++    assert c['serie_id'] is None and c['estado'] == 'programada'
++    assert cliente.post(f"/admin/clases/{c['id']}/cancelar", headers=ADMIN).status_code == 409

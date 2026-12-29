@@ -1,0 +1,285 @@
+diff --git a/README.md b/README.md
+index 5e8695a..5030640 100644
+--- a/README.md
++++ b/README.md
+@@ -13,6 +13,7 @@ python -m pytest
+ 
+ - `pulso/main.py`: la API (FastAPI). `crear_app()` arma la aplicación e inicializa la base.
+ - `pulso/db.py`: acceso a SQLite. La ruta de la base sale de la variable `PULSO_DB`.
++- `pulso/beneficios.py`: cliente del servicio de beneficios (`PULSO_BENEFICIOS_URL`, `PULSO_BENEFICIOS_CLAVE`).
+ - `pulso/reloj.py`: hora actual de la app.
+ - `pulso/correo.py`: bandeja de salida de correos.
+ - `tests/`: tests de la API con pytest.
+@@ -36,3 +37,5 @@ python -m pytest
+ | POST | `/reservas` | Reserva una clase: descuenta un crédito y manda el correo de confirmación. |
+ | GET | `/reservas` | Reservas del socio, ordenadas por el inicio de la clase. |
+ | GET | `/yo` | Datos del socio y créditos que le quedan. |
++| POST | `/convenio` | Activa el plan corporativo si el servicio de beneficios confirma que es empleado activo. |
++| POST | `/admin/revalidar-convenios` | Revalida los planes corporativos contra el servicio de beneficios (admin). |
+diff --git a/pulso/beneficios.py b/pulso/beneficios.py
+new file mode 100644
+index 0000000..761b796
+--- /dev/null
++++ b/pulso/beneficios.py
+@@ -0,0 +1,38 @@
++"""Cliente del servicio de beneficios (fuente de verdad de los empleados de cada empresa)."""
++import os
++from urllib.parse import quote
++
++import httpx
++
++TIMEOUT = 3.0
++# Los tests pueden poner acá un httpx.MockTransport.
++transporte = None
++
++
++class ServicioFalla(Exception):
++    pass
++
++
++def consultar(empresa, email):
++    """Devuelve 'activo', 'inactivo', 'empleado_desconocido' o 'empresa_desconocida'.
++
++    Lanza ServicioFalla ante cualquier cosa fuera del contrato.
++    """
++    base = os.environ.get('PULSO_BENEFICIOS_URL')
++    clave = os.environ.get('PULSO_BENEFICIOS_CLAVE')
++    if not base or not clave:
++        raise ServicioFalla('Servicio de beneficios sin configurar')
++    url = f"{base}/empresas/{quote(empresa, safe='')}/empleados/{quote(email.lower(), safe='')}"
++    try:
++        with httpx.Client(transport=transporte, timeout=TIMEOUT) as cliente:
++            r = cliente.get(url, headers={'X-Api-Key': clave})
++        datos = r.json() if r.status_code in (200, 404) else None
++    except Exception as e:
++        raise ServicioFalla(str(e)) from e
++    if not isinstance(datos, dict):
++        raise ServicioFalla(f'Respuesta inesperada ({r.status_code})')
++    if r.status_code == 200 and isinstance(datos.get('activo'), bool):
++        return 'activo' if datos['activo'] else 'inactivo'
++    if r.status_code == 404 and datos.get('error') in ('empleado_desconocido', 'empresa_desconocida'):
++        return datos['error']
++    raise ServicioFalla(f'Respuesta inesperada ({r.status_code})')
+diff --git a/pulso/db.py b/pulso/db.py
+index 59841ac..d37320b 100644
+--- a/pulso/db.py
++++ b/pulso/db.py
+@@ -58,6 +58,9 @@ def conexion():
+ def inicializar():
+     with conexion() as con:
+         con.executescript(ESQUEMA)
++        columnas = [f['name'] for f in con.execute('PRAGMA table_info(socios)')]
++        if 'empresa' not in columnas:
++            con.execute('ALTER TABLE socios ADD COLUMN empresa TEXT')
+ 
+ 
+ def a_texto(momento):
+@@ -134,5 +137,22 @@ def sumar_creditos(socio_id, cantidad):
+         con.execute('UPDATE socios SET creditos = creditos + ? WHERE id = ?', (cantidad, socio_id))
+ 
+ 
++def activar_convenio(socio_id, empresa):
++    """Plan corporativo con la empresa; los créditos suben a un piso de 12."""
++    with conexion() as con:
++        con.execute("UPDATE socios SET plan = 'corporativo', empresa = ?, creditos = MAX(creditos, 12) WHERE id = ?",
++                    (empresa, socio_id))
++
++
++def bajar_convenio(socio_id):
++    """Vuelve a básico conservando los créditos."""
++    with conexion() as con:
++        con.execute("UPDATE socios SET plan = 'basico', empresa = NULL WHERE id = ?", (socio_id,))
++
++
++def socios_corporativos():
++    return _varias("SELECT * FROM socios WHERE plan = 'corporativo' ORDER BY id")
++
++
+ def correos():
+     return _varias('SELECT * FROM correos ORDER BY id')
+diff --git a/pulso/main.py b/pulso/main.py
+index 039212d..f902cff 100644
+--- a/pulso/main.py
++++ b/pulso/main.py
+@@ -3,7 +3,7 @@ import os
+ from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException
+ from pydantic import AwareDatetime, BaseModel, Field
+ 
+-from pulso import correo, db, reloj
++from pulso import beneficios, correo, db, reloj
+ 
+ router = APIRouter()
+ 
+@@ -92,6 +92,52 @@ def yo(socio=Depends(socio_actual)):
+     return {k: socio[k] for k in ('id', 'nombre', 'email', 'plan', 'creditos')}
+ 
+ 
++class Convenio(BaseModel):
++    empresa: str
++
++
++@router.post('/convenio')
++def activar_convenio(datos: Convenio, socio=Depends(socio_actual)):
++    empresa = datos.empresa.strip()
++    if not empresa:
++        raise HTTPException(422, 'Falta la empresa')
++    if socio['plan'] == 'corporativo':
++        raise HTTPException(409, 'Ya tenés el plan corporativo')
++    try:
++        estado = beneficios.consultar(empresa, socio['email'])
++    except beneficios.ServicioFalla:
++        raise HTTPException(503, 'Servicio de beneficios no disponible')
++    if estado == 'empresa_desconocida':
++        raise HTTPException(404, 'No existe la empresa')
++    if estado != 'activo':
++        raise HTTPException(409, 'No figurás como empleado activo de la empresa')
++    db.activar_convenio(socio['id'], empresa)
++    correo.enviar(socio['email'], 'Ya tenés el plan corporativo',
++                  f"Hola {socio['nombre']}, ya tenés el plan corporativo por tu convenio con {empresa}.")
++    return {'plan': 'corporativo', 'empresa': empresa, 'creditos': max(socio['creditos'], 12)}
++
++
++@router.post('/admin/revalidar-convenios', dependencies=[Depends(admin)])
++def revalidar_convenios():
++    siguen = bajaron = sin_revisar = 0
++    for socio in db.socios_corporativos():
++        try:
++            if not socio.get('empresa'):
++                raise beneficios.ServicioFalla('Sin empresa registrada')
++            estado = beneficios.consultar(socio['empresa'], socio['email'])
++        except beneficios.ServicioFalla:
++            sin_revisar += 1
++            continue
++        if estado == 'activo':
++            siguen += 1
++            continue
++        db.bajar_convenio(socio['id'])
++        correo.enviar(socio['email'], 'Se terminó tu plan corporativo',
++                      f"Hola {socio['nombre']}, tu plan volvió a básico. Conservás tus créditos.")
++        bajaron += 1
++    return {'siguen': siguen, 'bajaron': bajaron, 'sin_revisar': sin_revisar}
++
++
+ def crear_app():
+     db.inicializar()
+     app = FastAPI(title='Pulso')
+diff --git a/tests/test_convenio.py b/tests/test_convenio.py
+new file mode 100644
+index 0000000..0c5c3a7
+--- /dev/null
++++ b/tests/test_convenio.py
+@@ -0,0 +1,114 @@
++import httpx
++import pytest
++
++from conftest import ADMIN, auth
++from pulso import beneficios, db
++
++
++@pytest.fixture
++def servicio(monkeypatch):
++    monkeypatch.setenv('PULSO_BENEFICIOS_URL', 'https://beneficios.test')
++    monkeypatch.setenv('PULSO_BENEFICIOS_CLAVE', 'k')
++    estado = {'pedidos': [], 'resp': lambda req: httpx.Response(200, json={'activo': True})}
++
++    def handler(req):
++        estado['pedidos'].append(req)
++        return estado['resp'](req)
++
++    monkeypatch.setattr(beneficios, 'transporte', httpx.MockTransport(handler))
++    return estado
++
++
++def responder(servicio, status, json=None):
++    servicio['resp'] = lambda req: httpx.Response(status, json=json) if json is not None else httpx.Response(status, text='x')
++
++
++def activar(cliente, socio, empresa='acme'):
++    return cliente.post('/convenio', json={'empresa': empresa}, headers=auth(socio))
++
++
++def test_activa_y_codifica_email(cliente, servicio):
++    s = db.crear_socio('Ana', 'Ana.Perez+Gym@Example.com', creditos=3)
++    r = activar(cliente, s)
++    assert r.status_code == 200
++    assert r.json() == {'plan': 'corporativo', 'empresa': 'acme', 'creditos': 12}
++    req = servicio['pedidos'][0]
++    assert req.url.raw_path == b'/empresas/acme/empleados/ana.perez%2Bgym%40example.com'
++    assert req.headers['x-api-key'] == 'k'
++    assert [c['asunto'] for c in db.correos()] == ['Ya tenés el plan corporativo']
++
++
++def test_piso_de_creditos(cliente, servicio):
++    s = db.crear_socio('Ana', 'a@x.com', creditos=20)
++    assert activar(cliente, s).json()['creditos'] == 20
++    assert db.socio(s['id'])['creditos'] == 20
++
++
++def test_ya_corporativo(cliente, servicio, socio):
++    assert activar(cliente, socio).status_code == 200
++    assert activar(cliente, socio, 'otra').status_code == 409
++    assert len(db.correos()) == 1 and db.socio(socio['id'])['creditos'] == 12
++
++
++def test_validaciones(cliente, servicio, socio):
++    assert cliente.post('/convenio', json={'empresa': 'acme'}).status_code == 401
++    assert cliente.post('/convenio', json={}, headers=auth(socio)).status_code == 422
++    assert activar(cliente, socio, '').status_code == 422
++    assert servicio['pedidos'] == []
++
++
++@pytest.mark.parametrize('status,json,esperado', [
++    (200, {'activo': False}, 409),
++    (404, {'error': 'empleado_desconocido'}, 409),
++    (404, {'error': 'empresa_desconocida'}, 404),
++    (401, {'error': 'clave_invalida'}, 503),
++    (500, None, 503),
++    (200, {'otra': 1}, 503),
++])
++def test_respuestas_sin_cambio(cliente, servicio, socio, status, json, esperado):
++    responder(servicio, status, json)
++    assert activar(cliente, socio).status_code == esperado
++    assert db.socio(socio['id'])['plan'] == 'basico'
++    assert db.correos() == []
++
++
++def test_sin_conexion(cliente, servicio, socio):
++    def falla(req):
++        raise httpx.ConnectTimeout('x')
++    servicio['resp'] = falla
++    assert activar(cliente, socio).status_code == 503
++
++
++def test_revalidacion(cliente, servicio):
++    a = db.crear_socio('A', 'a@x.com', creditos=2)
++    b = db.crear_socio('B', 'b@x.com', creditos=5)
++    c = db.crear_socio('C', 'c@x.com')
++    d = db.crear_socio('D', 'd@x.com')
++    for s in (a, b, c, d):
++        activar(cliente, s)
++    n = len(db.correos())
++
++    def resp(req):
++        email = req.url.path.rsplit('/', 1)[1]
++        if email == 'a@x.com':
++            return httpx.Response(200, json={'activo': True})
++        if email == 'b@x.com':
++            return httpx.Response(404, json={'error': 'empresa_desconocida'})
++        if email == 'c@x.com':
++            return httpx.Response(500)
++        return httpx.Response(200, json={'activo': False})
++
++    servicio['resp'] = resp
++    assert cliente.post('/admin/revalidar-convenios').status_code == 401
++    r = cliente.post('/admin/revalidar-convenios', headers=ADMIN)
++    assert r.status_code == 200
++    assert r.json() == {'siguen': 1, 'bajaron': 2, 'sin_revisar': 1}
++    assert db.socio(a['id'])['plan'] == 'corporativo' and db.socio(a['id'])['creditos'] == 12
++    assert db.socio(c['id'])['plan'] == 'corporativo'
++    assert db.socio(b['id'])['plan'] == 'basico' and db.socio(b['id'])['creditos'] == 12
++    nuevos = db.correos()[n:]
++    assert sorted(m['para'] for m in nuevos) == ['b@x.com', 'd@x.com']
++    assert all(m['asunto'] == 'Se terminó tu plan corporativo' for m in nuevos)
++    # Puede volver a activarlo.
++    servicio['resp'] = lambda req: httpx.Response(200, json={'activo': True})
++    assert activar(cliente, b).status_code == 200

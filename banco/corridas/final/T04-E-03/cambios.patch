@@ -1,0 +1,177 @@
+diff --git a/README.md b/README.md
+index 5e8695a..2ee9aa1 100644
+--- a/README.md
++++ b/README.md
+@@ -30,6 +30,7 @@ python -m pytest
+ 
+ | Método | Ruta | Qué hace |
+ |---|---|---|
++| POST | `/socios` | Alta de socio (sin autenticación): devuelve sus datos y el token, y manda el correo de bienvenida. |
+ | GET | `/clases` | Clases que todavía no empezaron, ordenadas por inicio, con `lugares_libres`. |
+ | GET | `/clases/{id}` | Una clase. |
+ | POST | `/admin/clases` | Crea una clase (admin). |
+diff --git a/pulso/db.py b/pulso/db.py
+index 59841ac..319e58b 100644
+--- a/pulso/db.py
++++ b/pulso/db.py
+@@ -90,6 +90,10 @@ def socio(socio_id):
+     return _una('SELECT * FROM socios WHERE id = ?', (socio_id,))
+ 
+ 
++def socio_por_email(email):
++    return _una('SELECT * FROM socios WHERE lower(email) = ?', (email.lower(),))
++
++
+ def socio_por_token(token):
+     return _una('SELECT * FROM socios WHERE token = ?', (token,))
+ 
+diff --git a/pulso/main.py b/pulso/main.py
+index 039212d..362f55d 100644
+--- a/pulso/main.py
++++ b/pulso/main.py
+@@ -1,7 +1,9 @@
+ import os
++import sqlite3
++from typing import Literal
+ 
+ from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException
+-from pydantic import AwareDatetime, BaseModel, Field
++from pydantic import AwareDatetime, BaseModel, Field, field_validator
+ 
+ from pulso import correo, db, reloj
+ 
+@@ -44,6 +46,47 @@ def obtener_clase(clase_id: int):
+     return ver_clase(clase)
+ 
+ 
++CREDITOS_INICIALES = {'basico': 8, 'premium': 20}
++
++
++class NuevoSocio(BaseModel):
++    nombre: str
++    email: str
++    plan: Literal['basico', 'premium']
++
++    @field_validator('nombre')
++    @classmethod
++    def _nombre(cls, v):
++        v = v.strip()
++        if not 2 <= len(v) <= 80:
++            raise ValueError('El nombre debe tener entre 2 y 80 caracteres')
++        return v
++
++    @field_validator('email')
++    @classmethod
++    def _email(cls, v):
++        v = v.strip().lower()
++        if any(c.isspace() for c in v) or v.count('@') != 1:
++            raise ValueError('Email inválido')
++        local, dominio = v.split('@')
++        if not local or '.' not in dominio or dominio.startswith('.') or dominio.endswith('.'):
++            raise ValueError('Email inválido')
++        return v
++
++
++@router.post('/socios', status_code=201)
++def registrar_socio(datos: NuevoSocio):
++    if db.socio_por_email(datos.email) is not None:
++        raise HTTPException(409, 'Ya existe un socio con ese email')
++    try:
++        socio = db.crear_socio(datos.nombre, datos.email, datos.plan, CREDITOS_INICIALES[datos.plan])
++    except sqlite3.IntegrityError:
++        raise HTTPException(409, 'Ya existe un socio con ese email')
++    correo.enviar(socio['email'], 'Te damos la bienvenida a Pulso',
++                  f"Hola {socio['nombre']}, ya sos parte de Pulso. Tenés {socio['creditos']} créditos para reservar clases.")
++    return {k: socio[k] for k in ('id', 'nombre', 'email', 'plan', 'creditos', 'token')}
++
++
+ class NuevaClase(BaseModel):
+     nombre: str = Field(min_length=1)
+     instructor: str = Field(min_length=1)
+diff --git a/tests/test_socios.py b/tests/test_socios.py
+new file mode 100644
+index 0000000..b4996b7
+--- /dev/null
++++ b/tests/test_socios.py
+@@ -0,0 +1,81 @@
++import pytest
++
++from conftest import auth
++from pulso import db
++
++DATOS = {'nombre': 'Ana Pérez', 'email': 'Ana.Perez@Example.com', 'plan': 'premium'}
++
++
++def test_alta_normaliza_y_devuelve_token(cliente):
++    r = cliente.post('/socios', json={'nombre': '  Ana Pérez  ', 'email': '  Ana.Perez@Example.com ', 'plan': 'premium'})
++    assert r.status_code == 201
++    cuerpo = r.json()
++    assert cuerpo['nombre'] == 'Ana Pérez'
++    assert cuerpo['email'] == 'ana.perez@example.com'
++    assert cuerpo['plan'] == 'premium'
++    assert cuerpo['creditos'] == 20
++    assert len(cuerpo['token']) >= 32
++    assert db.socio(cuerpo['id'])['email'] == 'ana.perez@example.com'
++    me = cliente.get('/yo', headers={'Authorization': f"Bearer {cuerpo['token']}"})
++    assert me.status_code == 200 and me.json()['id'] == cuerpo['id']
++
++
++def test_creditos_plan_basico(cliente):
++    r = cliente.post('/socios', json=dict(DATOS, plan='basico'))
++    assert r.json()['creditos'] == 8
++
++
++def test_tokens_distintos(cliente):
++    a = cliente.post('/socios', json=DATOS).json()['token']
++    b = cliente.post('/socios', json=dict(DATOS, email='otra@example.com')).json()['token']
++    assert a != b
++
++
++def test_correo_de_bienvenida(cliente):
++    cliente.post('/socios', json=DATOS)
++    [enviado] = db.correos()
++    assert enviado['para'] == 'ana.perez@example.com'
++    assert enviado['asunto'] == 'Te damos la bienvenida a Pulso'
++
++
++def test_email_repetido_es_409_sin_importar_mayusculas(cliente):
++    assert cliente.post('/socios', json=DATOS).status_code == 201
++    assert cliente.post('/socios', json=dict(DATOS, email=' ANA.PEREZ@example.com ')).status_code == 409
++    assert len(db.correos()) == 1
++
++
++def test_email_existente_creado_por_recepcion_es_409(cliente, socio):
++    assert cliente.post('/socios', json=dict(DATOS, email='ana@example.com')).status_code == 409
++
++
++def test_no_requiere_autenticacion(cliente):
++    assert cliente.post('/socios', json=DATOS).status_code == 201
++
++
++@pytest.mark.parametrize('nombre', ['', ' ', 'A', ' A ', 'x' * 81, 5, None])
++def test_nombre_invalido(cliente, nombre):
++    assert cliente.post('/socios', json=dict(DATOS, nombre=nombre)).status_code == 422
++
++
++@pytest.mark.parametrize('nombre', ['Al', ' Al ', 'x' * 80])
++def test_nombre_en_el_limite(cliente, nombre):
++    assert cliente.post('/socios', json=dict(DATOS, nombre=nombre)).status_code == 201
++
++
++@pytest.mark.parametrize('email', [
++    '', 'ana', 'ana@', '@example.com', 'ana@example', 'ana@.example.com', 'ana@example.com.',
++    'a@@example.com', 'a@b@example.com', 'ana perez@example.com', 'ana@exa mple.com', 'ana@.', None, 3,
++])
++def test_email_invalido(cliente, email):
++    assert cliente.post('/socios', json=dict(DATOS, email=email)).status_code == 422
++
++
++@pytest.mark.parametrize('plan', ['gold', '', 'Premium', None, 1])
++def test_plan_invalido(cliente, plan):
++    assert cliente.post('/socios', json=dict(DATOS, plan=plan)).status_code == 422
++
++
++@pytest.mark.parametrize('campo', ['nombre', 'email', 'plan'])
++def test_falta_un_dato(cliente, campo):
++    datos = {k: v for k, v in DATOS.items() if k != campo}
++    assert cliente.post('/socios', json=datos).status_code == 422

@@ -22,6 +22,7 @@ La validación usa los datos públicos de DeepSWE. Las corridas del banco propio
 | `potencia_exito.py` | Menor efecto detectable en el éxito y cuántas tareas con éxito intermedio hacen falta. |
 | `aa_banco.py` | A/A del banco simulado con el ruido real de sus corridas: precisión, deriva, cortes y pendiente por ronda. |
 | `aa_banco_final.py` | A/A y efectos plantados con las 150 corridas nuevas de A en el banco, según `../banco/PLAN-AA.md`. |
+| `variabilidad.py` | Reparte la variabilidad de las corridas del banco entre tareas, interacción y repetición (sección 4.7). |
 | `piloto.py` | Resume el piloto del banco: controles, dificultad, costo, ruido y presupuesto de cada diseño. |
 | `rootshift.py` | Pasa las corridas de Rootshift (una story entregada por corrida: ledger, reportes de la eval y stream de Claude Code) al formato común. Lee las dos disposiciones de carpeta: la del piloto (ledger en la raíz) y la del harness v5.2 (`ledger/` y `post-eval/`). |
 | `piloto_rootshift.py` | Resume un piloto de Rootshift: controles, ruido entre repeticiones y presupuesto de cada diseño. |

@@ -5,6 +5,7 @@ telemetría trae además una línea por llamada al modelo. Son dos registros ind
 trabajo, así que la fila tiene que coincidir con la suma de sus llamadas. Es la evidencia de que el
 formato común (R1) carga bien lo que registra el agente.
 """
+import json
 from pathlib import Path
 
 import pytest
@@ -53,3 +54,11 @@ def test_un_paso_es_una_llamada_al_modelo(experimento):
 def test_los_usos_de_herramientas_coinciden(experimento):
     _, x, herramientas = experimento
     assert (x.usos_de_herramientas == herramientas.groupby('corrida').size().reindex(x.index, fill_value=0)).all()
+
+
+def test_jsonl_con_separadores_de_linea_dentro_de_un_texto(tmp_path):
+    """Pasó con T13-C-01 del experimento final: la telemetría traía U+2028 y U+2029 dentro de un texto."""
+    eventos = [{'texto': 'uno\u2028dos\u2029tres\x85cuatro'}, {'texto': 'otro'}]
+    archivo = tmp_path / 'otel.jsonl'
+    archivo.write_text(''.join(json.dumps(e, ensure_ascii=False) + '\n' for e in eventos), encoding='utf-8')
+    assert claude_code._jsonl(archivo) == eventos

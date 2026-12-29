@@ -19,7 +19,8 @@ from formato import COLUMNAS, validar
 def _jsonl(ruta):
     if not ruta.exists():
         return []
-    return [json.loads(l) for l in ruta.read_text(encoding='utf-8').splitlines() if l.strip()]
+    # No splitlines(): también corta en U+2028 y U+2029, que pueden venir dentro de un texto del JSON.
+    return [json.loads(l) for l in ruta.read_text(encoding='utf-8').split('\n') if l.strip()]
 
 
 def _nombre(evento):
